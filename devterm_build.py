@@ -1,0 +1,155 @@
+"""Project configuration, bundled toolchain, and shared build command."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+CONFIG = "devterm.json"
+VERSION = "0.15.2"
+C_SOURCES = {".c"}
+CPP_SOURCES = {".C", ".cpp", ".cc", ".cxx"}
+FIELDS = {"sources", "name", "c_flags", "cpp_flags", "link_flags"}
+
+
+class BuildError(Exception):
+    pass
+
+
+def project_file(source):
+    for folder in (source.parent, *source.parent.parents):
+        candidate = folder / CONFIG
+        if candidate.is_file():
+            return candidate
+    return source.parent / CONFIG
+
+
+def default_config(source):
+    return {
+        "name": source.stem if re.fullmatch(r"[\w-]+", source.stem) else "program",
+        "sources": [source.name],
+        "c_flags": ["-std=c17", "-Wall", "-Wextra", "-g"],
+        "cpp_flags": ["-std=c++17", "-Wall", "-Wextra", "-g"],
+        "link_flags": [],
+    }
+
+
+def read_config(source):
+    config_path = source if source.name == CONFIG else project_file(source)
+    settings = default_config(source)
+    if config_path.exists():
+        try:
+            loaded = json.loads(config_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as error:
+            raise BuildError(f"{config_path}: {error}") from error
+        if not isinstance(loaded, dict) or loaded.keys() - FIELDS or "sources" not in loaded:
+            raise BuildError(f"{config_path}: expected sources and optional name, c_flags, cpp_flags, link_flags")
+        settings.update(loaded)
+    elif source.name == CONFIG:
+        raise BuildError(f"Save {config_path} before building")
+    name = settings["name"]
+    if not isinstance(name, str) or not re.fullmatch(r"[\w-]+", name):
+        raise BuildError("Project name must contain only letters, numbers, underscores or hyphens")
+    for field in ("sources", "c_flags", "cpp_flags", "link_flags"):
+        values = settings[field]
+        if not isinstance(values, list) or not all(isinstance(v, str) and v and "\0" not in v for v in values):
+            raise BuildError(f"{field} must be an array of nonempty strings")
+    sources = [(config_path.parent / entry).resolve() for entry in settings["sources"]]
+    if not sources or len(sources) != len(set(sources)):
+        raise BuildError("List at least one source file and list each file once")
+    for entry in sources:
+        if entry.suffix not in C_SOURCES | CPP_SOURCES or not entry.is_file():
+            raise BuildError(f"Expected an existing C or C++ source file: {entry}")
+    return config_path.parent, settings, sources
+
+
+def bundled_compiler():
+    bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+    archives = list(bundle.glob("zig-*" + VERSION + ".*")) if getattr(sys, "frozen", False) else []
+    if not archives:
+        if getattr(sys, "frozen", False):
+            raise BuildError("The bundled Zig compiler is missing")
+        return None
+    archive = archives[0]
+    if os.name == "nt":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches"
+    else:
+        base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+    cache = base / "devterm" / "toolchains"
+    folder = archive.name.removesuffix(".tar.xz").removesuffix(".zip")
+    destination = cache / folder
+    executable = "zig.exe" if os.name == "nt" else "zig"
+    if not (destination / executable).is_file():
+        cache.mkdir(parents=True, exist_ok=True)
+        print(f"Installing the bundled Zig {VERSION} toolchain into {cache}…", flush=True)
+        with tempfile.TemporaryDirectory(dir=cache) as staging:
+            if archive.suffix == ".zip":
+                with zipfile.ZipFile(archive) as package:
+                    package.extractall(staging)
+            else:
+                with tarfile.open(archive) as package:
+                    package.extractall(staging, filter="data")
+            extracted = Path(staging) / folder
+            if not (extracted / executable).is_file() or not (extracted / "lib").is_dir():
+                raise BuildError("The bundled toolchain archive is incomplete")
+            try:
+                extracted.rename(destination)
+            except OSError:
+                if not (destination / executable).is_file():
+                    raise
+    return str(destination / executable)
+
+
+def driver(zig, cpp):
+    if zig:
+        target = ["-target", "x86_64-windows-gnu"] if os.name == "nt" else []
+        return [zig, "c++" if cpp else "cc", *target]
+    name = "g++" if cpp else "gcc"
+    compiler = shutil.which(name)
+    if not compiler:
+        raise BuildError(f"{name} is required when running from source")
+    return [compiler]
+
+
+def invoke(command, root):
+    result = subprocess.run(command, cwd=root)
+    if result.returncode:
+        raise BuildError(f"Build failed (exit {result.returncode})")
+
+
+def build(source):
+    root, settings, sources = read_config(source.absolute())
+    zig = bundled_compiler()
+    output = root / ".devterm" / "build"
+    output.mkdir(parents=True, exist_ok=True)
+    filename = settings["name"] + (".exe" if os.name == "nt" else "")
+    executable = output / filename
+    print(f"Building {settings['name']} ({len(sources)} source file(s))…", flush=True)
+    with tempfile.TemporaryDirectory(dir=output) as work:
+        objects = []
+        uses_cpp = False
+        for index, entry in enumerate(sources):
+            cpp = entry.suffix in CPP_SOURCES
+            uses_cpp |= cpp
+            obj = Path(work) / f"{index}.o"
+            flags = settings["cpp_flags" if cpp else "c_flags"]
+            invoke([*driver(zig, cpp), *flags, "-c", str(entry), "-o", str(obj)], root)
+            objects.append(str(obj))
+        staged = Path(work) / filename
+        invoke([*driver(zig, uses_cpp), *objects, *settings["link_flags"], "-o", str(staged)], root)
+        staged.replace(executable)
+    print(f"Built {executable}", flush=True)
+    return executable, root
+
+
+def run(source):
+    executable, root = build(source)
+    print("\nRunning…\n", flush=True)
+    return subprocess.run([str(executable)], cwd=root).returncode

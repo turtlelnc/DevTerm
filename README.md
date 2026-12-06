@@ -1,0 +1,72 @@
+# DevTerm
+
+DevTerm 是一个在终端里编辑、编译和运行 C/C++ 的编辑器。它支持语法高亮、行号、自动缩进和多文件项目。Release 中每个平台各有一个可执行文件，内置 Zig 0.15.2 的 C/C++ 编译器与运行库。首次编译会将工具链解包到当前用户的缓存目录。
+
+## 运行
+
+在 GitHub Releases 中选择 Linux x86-64、Linux ARM64、macOS Intel、macOS Apple Silicon 或 Windows x64 文件。安装包构建通过后，Release 会附上 `SHA256SUMS`。
+
+Linux 示例：
+
+```sh
+chmod +x devterm-x86_64-linux
+./devterm-x86_64-linux main.cpp
+```
+
+在 macOS 上，把文件名替换为 `devterm-aarch64-macos` 或 `devterm-x86_64-macos`。当前 CI 使用 PyInstaller 提供的临时签名，没有 Apple Developer ID 公证。macOS 可能要求在「系统设置 → 隐私与安全性」中确认打开。Windows 使用 Windows Terminal 或 PowerShell 运行 `.\devterm-x86_64-windows.exe main.cpp`。
+
+从源码运行需要 Python 3.12 和 PATH 中的 GCC/G++。Windows 还需要 `windows-curses`。
+
+```sh
+python3 devterm.py main.cpp
+python3 devterm.py --build devterm.json
+python3 devterm.py --run devterm.json
+```
+
+## 快捷键
+
+| 操作 | macOS（配置终端映射后） | 通用键位 |
+| --- | --- | --- |
+| 编译 | ⌘B | Ctrl+B 或 F9 |
+| 编译并运行 | ⌘R | Ctrl+R 或 F5 |
+| 保存 | ⌘S | Ctrl+S |
+| 编译设置 | ⌘, | F6 |
+| 打开文件 | | Ctrl+O |
+| 退出 | | Ctrl+Q |
+
+终端应用通常会在 DevTerm 收到按键之前处理 Command 组合键。在 iTerm2 的 **Settings → Profiles → Keys → Key Mappings** 为 DevTerm 使用的配置添加以下映射。每项选择 **Send Hex Code**，输入对应的字节。
+
+| 按键 | 字节 |
+| --- | --- |
+| ⌘B | `0x1b 0x62` |
+| ⌘R | `0x1b 0x72` |
+| ⌘S | `0x1b 0x73` |
+| ⌘, | `0x1b 0x2c` |
+
+如果逗号组合键被全局设置占用，可使用 F6。终端配置也可以先将自己的同名绑定改到其他组合键，再使用上表的应用绑定。
+
+## 多文件项目
+
+打开源码，按 F6 编辑 `devterm.json`。保存后再按 F6 返回原文件。DevTerm 会从当前文件所在目录向上查找项目配置。可以从项目中的任一源码或头文件发起构建。
+
+```json
+{
+  "name": "hello",
+  "sources": ["src/main.cpp", "src/helper.c"],
+  "c_flags": ["-std=c17", "-Wall", "-Wextra", "-g", "-Iinclude"],
+  "cpp_flags": ["-std=c++17", "-Wall", "-Wextra", "-g", "-Iinclude"],
+  "link_flags": []
+}
+```
+
+每个源文件按其语言编译。项目包含 C++ 时会用 C++ 驱动链接，跨语言函数的声明需使用 `extern "C"`。路径和编译器选项都相对于项目目录，编译器输出直接显示在终端，编译成功后可执行文件位于 `.devterm/build/`。没有项目配置时会编译当前源文件。
+
+## 打包与发布
+
+```sh
+python3 -m pip install -r requirements-release.txt
+python3 scripts/package.py
+python3 tests/smoke_build.py ./dist/devterm-x86_64-linux
+```
+
+打包要在目标平台原生运行。脚本校验官方 Zig 压缩包的 SHA-256 后再把它打进可执行文件。GitHub Actions 为五个目标打包并运行单文件与混合语言项目测试。推送 `v*` 标签后，只有五个目标全部通过才会创建 Release 并附上可执行文件和校验和。Zig 发行包的许可证和各运行库声明随工具链保留。

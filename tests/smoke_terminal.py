@@ -1,0 +1,53 @@
+"""Exercise editing, shortcut handling, settings, and compilation in a PTY."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+import pexpect
+
+
+def main():
+    command = sys.argv[1:] or [
+        sys.executable, str(Path(__file__).resolve().parents[1] / "devterm.py"),
+    ]
+    env = dict(os.environ, TERM="xterm-256color")
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "hello.c"
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=120) as app:
+            app.expect_exact("New file")
+            app.send('#include <stdio.h>\rint main(void) { puts("TERMINAL-OK"); }\r')
+            app.send("\x1bs")
+            app.expect_exact("Saved")
+            assert "puts" in source.read_text()
+            app.send("\x1b,")
+            app.expect_exact("Project settings")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert (source.parent / "devterm.json").is_file()
+            app.send("\x1b[17~")
+            app.expect_exact("Opened")
+            app.send("\x1bb")
+            app.expect_exact("Build succeeded")
+            app.expect_exact("Press Enter")
+            app.sendline("")
+            app.expect_exact("Build succeeded")
+            app.send("\x1br")
+            app.expect_exact("TERMINAL-OK")
+            app.expect_exact("Press Enter")
+            app.sendline("")
+            app.expect_exact("Program exited (0)")
+            app.send("broken")
+            app.sendcontrol("q")
+            app.expect_exact("Unsaved changes")
+            app.sendline("n")
+            app.expect(pexpect.EOF)
+            app.close()
+            assert app.exitstatus == 0
+            assert "broken" not in source.read_text()
+    print("Terminal shortcut, settings, build, and run checks passed.")
+
+
+if __name__ == "__main__":
+    main()

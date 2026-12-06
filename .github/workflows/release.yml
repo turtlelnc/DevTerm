@@ -1,0 +1,74 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-22.04, target: x86_64-linux, extension: ""}
+          - {runner: ubuntu-22.04-arm, target: aarch64-linux, extension: ""}
+          - {runner: macos-15-intel, target: x86_64-macos, extension: ""}
+          - {runner: macos-15, target: aarch64-macos, extension: ""}
+          - {runner: windows-2022, target: x86_64-windows, extension: ".exe"}
+    env:
+      BINARY: dist/devterm-${{ matrix.target }}${{ matrix.extension }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-release.txt
+      - run: python -m pip install -r requirements-release.txt
+      - run: python scripts/package.py
+      - name: Test packaged executable
+        shell: bash
+        run: python tests/smoke_build.py "$PWD/$BINARY"
+      - name: Test interactive editor on Linux x64
+        if: matrix.target == 'x86_64-linux'
+        shell: bash
+        run: |
+          python -m pip install pexpect==4.9.0
+          python tests/smoke_terminal.py "$PWD/$BINARY"
+      - name: Save package
+        uses: actions/upload-artifact@v4
+        with:
+          name: devterm-${{ matrix.target }}
+          path: ${{ env.BINARY }}
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: package
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: devterm-*
+          merge-multiple: true
+          path: release
+      - name: Publish verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release
+          sha256sum devterm-* > SHA256SUMS
+          gh release create "$TAG" devterm-* SHA256SUMS --verify-tag --generate-notes
