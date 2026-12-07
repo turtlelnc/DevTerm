@@ -5,7 +5,6 @@ import curses
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -15,11 +14,11 @@ import unicodedata
 from devterm_build import (
     BuildError, CONFIG, CPP_SOURCES, C_SOURCES, build, default_config, project_file, run,
 )
-from highlight import KEYWORDS, lex
+from completion import candidates
+from highlight import lex
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 CLOSERS = set(PAIRS.values())
-IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*")
 CODE_FILES = C_SOURCES | CPP_SOURCES | {".h", ".hh", ".hpp", ".hxx"}
 PASTE_END = "\x1b[201~"
 
@@ -81,6 +80,8 @@ class Editor:
                 curses.init_pair(number, color, curses.COLOR_BLACK)
                 self.styles[style] = curses.color_pair(number)
         curses.raw()
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(35)
         self.screen.keypad(True)
 
     def open(self, path):
@@ -89,6 +90,9 @@ class Editor:
         self.path, self.lines, self.newline, self.encoding = path, lines, newline, encoding
         self.row = self.col = self.top = self.left = 0
         self.syntax = []
+        self.matches = []
+        self.selected = 0
+        self.prefix_length = 0
         self.dirty = False
         self.message = "Opened" if path.exists() else "New file"
 
@@ -137,8 +141,28 @@ class Editor:
             self.paint_line(y, gutter, room, line, self.top + y - 1)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
         screen.addstr(height - 1, 0, fit(" ^O Open  ^S Save  ^B Build  ^R Run  F6 Settings  F8 Complete  ^Q Quit", 0, span))
-        screen.move(self.row - self.top + 1, gutter + cursor - self.left)
+        y, x = self.row - self.top + 1, gutter + cursor - self.left
+        self.draw_matches(y, x, body, span)
+        screen.move(y, x)
         screen.refresh()
+
+    def draw_matches(self, y, x, body, span):
+        if not self.matches:
+            return
+        below, above = body - y, y - 1
+        count = min(6, len(self.matches), max(below, above))
+        if count == 0:
+            return
+        start = max(0, self.selected - count + 1)
+        rows = self.matches[start:start + count]
+        first = y + 1 if below >= count else y - count
+        size = min(span, max(width(label) for label, *_ in rows) + 7)
+        left = min(x, span - size)
+        for offset, (label, kind, _, _) in enumerate(rows):
+            line = fit(f" {kind:>3}  {label}", 0, size)
+            selected = start + offset == self.selected
+            attr = curses.A_REVERSE if selected else curses.A_NORMAL
+            self.screen.addstr(first + offset, left, line + " " * (size - width(line)), attr)
 
     def paint_line(self, y, gutter, room, line, index):
         while len(self.syntax) <= index:
@@ -171,6 +195,15 @@ class Editor:
             self.screen.move(height - 1, min(width(visible), span))
             self.screen.refresh()
             key = self.read_key()
+            if self.matches:
+                if key in (curses.KEY_UP, curses.KEY_DOWN):
+                    step = -1 if key == curses.KEY_UP else 1
+                    self.selected = (self.selected + step) % len(self.matches)
+                    continue
+                if key in ("\t", "\r", "\n", curses.KEY_ENTER):
+                    self.accept_completion()
+                    continue
+                self.matches = []
             if key == ("paste",):
                 value += "".join(char for char in self.read_paste() if char.isprintable())
             elif key in ("\n", "\r", curses.KEY_ENTER):
@@ -277,27 +310,29 @@ class Editor:
         return True
 
     def complete_identifier(self):
+        self.matches = []
+        self.selected = 0
+        if self.path.suffix not in CODE_FILES:
+            return
         line = self.lines[self.row]
-        if self.path.suffix not in CODE_FILES or not self.code_context(line, self.col):
-            return
-        if self.col < len(line) and (line[self.col].isalnum() or line[self.col] == "_"):
-            return
-        before = line[:self.col]
-        prefix = next((match[0] for match in IDENTIFIER.finditer(before)
-                       if match.end() == len(before)), "")
-        if not prefix:
-            self.message = "Type the start of a C/C++ identifier before completing"
-            return
-        candidates = KEYWORDS.union(word for row in self.lines for word in IDENTIFIER.findall(row))
-        matches = sorted(word for word in candidates if word.startswith(prefix) and word != prefix)
-        if not matches:
-            self.message = "No completions"
-            return
-        shared = os.path.commonprefix(matches)
-        if shared != prefix:
-            self.insert_paste(shared[len(prefix):])
-        if len(matches) > 1:
-            self.message = "Matches: " + "  ".join(matches[:8])
+        self.prefix_length, self.matches = candidates(
+            line[:self.col], line[self.col:], self.path, self.lines,
+            self.code_context(line, self.col),
+        )
+
+    def accept_completion(self):
+        _, kind, text, closing = self.matches[self.selected]
+        line = self.lines[self.row]
+        start = self.col - self.prefix_length
+        suffix = line[self.col:]
+        self.lines[self.row] = line[:start] + text + closing + suffix
+        self.col = start + len(text)
+        if kind == "hdr":
+            self.col += len(closing) or 1
+        self.matches = []
+        del self.syntax[self.row:]
+        self.dirty = True
+        self.message = ""
 
     def new_line(self, before, after, smart):
         indent = before[:len(before) - len(before.lstrip(" \t"))]
@@ -426,6 +461,15 @@ class Editor:
         while True:
             self.draw()
             key = self.read_key()
+            if self.matches:
+                if key in (curses.KEY_UP, curses.KEY_DOWN):
+                    step = -1 if key == curses.KEY_UP else 1
+                    self.selected = (self.selected + step) % len(self.matches)
+                    continue
+                if key in ("\t", "\r", "\n", curses.KEY_ENTER):
+                    self.accept_completion()
+                    continue
+                self.matches = []
             if key == ("paste",):
                 self.insert_paste(self.read_paste())
             elif key == "\x11":
@@ -454,6 +498,8 @@ class Editor:
                 self.move(key)
             else:
                 self.edit(key)
+                if isinstance(key, str) and (key.isalnum() or key in "_#<\""):
+                    self.complete_identifier()
 
 
 def main():

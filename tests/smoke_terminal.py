@@ -51,7 +51,7 @@ def main():
         with pexpect.spawn(command[0], [*command[1:], str(source)],
                            env=env, encoding="utf-8", timeout=120) as app:
             app.expect_exact("New file")
-            app.send("if(x){\rwchar_\x1b[19~ value;")
+            app.send("if(x){\rwchar_\t value;")
             app.sendcontrol("s")
             app.expect_exact("Saved")
             assert source.read_text() == "if(x){\n    wchar_t value;\n}"
@@ -60,6 +60,31 @@ def main():
             app.sendcontrol("s")
             app.expect_exact("Saved")
             assert source.read_text() == "if(x){\n    wchar_t value;\n    // { pairs?\n    int k[] = {\n  42,\n};\n}"
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "menu.cpp"
+        source.write_text("int calculate();\nint capacity;\n", encoding="utf-8")
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=10) as app:
+            app.expect_exact("Opened")
+            app.send("\x1bOB\x1bOBca")
+            app.expect_exact("fn  calculate")
+            app.expect_exact("var  capacity")
+            app.send("\x1b")
+            app.expect(pexpect.TIMEOUT, timeout=0.3)
+            app.send("\t")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text().endswith("\nca\t")
+            app.send("\x7fp")
+            app.expect_exact("var  capacity")
+            app.send("\t\r#incl")
+            app.expect_exact("pp  include <header>")
+            app.send("\x1bOB\t")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text().endswith('capacity\n#include ""')
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
