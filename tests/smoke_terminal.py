@@ -114,6 +114,26 @@ def main():
             assert source.read_text() == "?\n>    !code"
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "enhanced.c"
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=10) as app:
+            app.expect_exact("\x1b[?u")
+            app.send("\x1b[?0u")
+            app.expect_exact("\x1b[>1u")
+            app.send("int main(void) { return 0; }")
+            app.send("\x1b[115;9u")
+            app.expect_exact("Saved")
+            assert source.read_text() == "int main(void) { return 0; }"
+            app.send("\x1b[98;9u")
+            app.expect_exact("\x1b[<1u")
+            app.expect_exact("Build succeeded")
+            app.expect_exact("Press Enter")
+            app.sendline("")
+            app.expect_exact("\x1b[>1u")
+            app.send("\x1b[113;5u")
+            app.expect_exact("\x1b[<1u")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 

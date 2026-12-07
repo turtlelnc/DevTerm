@@ -38,7 +38,7 @@ python3 devterm.py --run devterm.json
 | 选到行首或行尾 | ⌘Shift+← / ⌘Shift+→ | Shift+Home / Shift+End |
 | 退出 | | Ctrl+Q |
 
-终端应用通常会在 DevTerm 收到按键之前处理 Command 组合键。在 iTerm2 的 **Settings → Profiles → Keys → Key Mappings** 为 DevTerm 使用的配置添加以下映射。每项选择 **Send Hex Code**，输入对应的字节。
+DevTerm 启动时会检测终端的扩展键盘协议，在支持的终端中自动识别传入的 Command 组合键。底部快捷键栏会显示当前模式。终端拦截的组合键需要在终端设置里映射。在 iTerm2 的 **Settings → Profiles → Keys → Key Mappings** 为 DevTerm 使用的配置添加以下映射。每项选择 **Send Hex Code**，输入对应的字节。
 
 | 按键 | 字节 |
 | --- | --- |

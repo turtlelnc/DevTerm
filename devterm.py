@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import stat
+import sys
 import subprocess
 import tempfile
 import unicodedata
@@ -24,12 +25,15 @@ SELECT_MOTION = {
     curses.KEY_SHOME: curses.KEY_HOME, curses.KEY_SEND: curses.KEY_END,
 }
 CSI_KEYS = {
+    "A": curses.KEY_UP, "B": curses.KEY_DOWN,
+    "C": curses.KEY_RIGHT, "D": curses.KEY_LEFT,
     "H": curses.KEY_HOME, "F": curses.KEY_END,
     "1;9D": curses.KEY_HOME, "1;9C": curses.KEY_END,
     "1;2D": curses.KEY_SLEFT, "1;2C": curses.KEY_SRIGHT,
     "1;2H": curses.KEY_SHOME, "1;2F": curses.KEY_SEND,
     "1;10D": curses.KEY_SHOME, "1;10C": curses.KEY_SEND,
 }
+COMMAND_KEYS = {ord("b"): "\x02", ord("r"): "\x12", ord("s"): "\x13", ord(","): curses.KEY_F6}
 CODE_FILES = C_SOURCES | CPP_SOURCES | {".h", ".hh", ".hpp", ".hxx"}
 PASTE_END = "\x1b[201~"
 
@@ -79,6 +83,8 @@ class Editor:
     def __init__(self, screen, path):
         self.screen = screen
         self.settings_source = None
+        self.extended_keys = False
+        self.waiting_for_keys = False
         self.open(path)
         self.styles = {}
         if curses.has_colors():
@@ -156,7 +162,11 @@ class Editor:
             if selection:
                 self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
-        screen.addstr(height - 1, 0, fit(" ^O Open  ^S Save  ^B Build  ^R Run  F6 Settings  F8 Complete  ^Q Quit", 0, span))
+        if self.extended_keys and sys.platform == "darwin":
+            hints = " ⌘B Build  ⌘R Run  ⌘S Save  ⌘, Settings  F8 Complete  ^O Open  ^Q Quit"
+        else:
+            hints = " ^B Build  ^R Run  ^S Save  F6 Settings  F8 Complete  ^O Open  ^Q Quit"
+        screen.addstr(height - 1, 0, fit(hints, 0, span))
         y, x = self.row - self.top + 1, gutter + cursor - self.left
         self.draw_matches(y, x, body, span)
         screen.move(y, x)
@@ -291,6 +301,7 @@ class Editor:
             return
 
         curses.def_prog_mode()
+        self.keyboard_mode(False)
         self.paste_mode(False)
         curses.endwin()
         try:
@@ -311,8 +322,10 @@ class Editor:
             except (EOFError, KeyboardInterrupt):
                 pass
             curses.reset_prog_mode()
-            self.paste_mode(True)
             self.screen.clearok(True)
+            self.draw()
+            self.paste_mode(True)
+            self.keyboard_mode(True)
 
     def paste_mode(self, enabled):
         if os.name != "nt":
@@ -398,7 +411,46 @@ class Editor:
         self.row += 1
         self.col = len(cursor_indent)
 
+    def keyboard_mode(self, enabled):
+        if self.extended_keys:
+            print("\x1b[>1u" if enabled else "\x1b[<1u", end="", flush=True)
+
+    def decode_csi(self, sequence):
+        if sequence == "200~":
+            return ("paste",)
+        if sequence in CSI_KEYS:
+            return CSI_KEYS[sequence]
+        if not sequence.endswith("u"):
+            return "\x1b"
+        parameters = sequence[:-1]
+        if parameters.startswith("?") and parameters[1:].isdigit():
+            return ("keyboard-supported",)
+        code, _, modifier = parameters.partition(";")
+        if not code.isdigit() or (modifier and not modifier.isdigit()):
+            return "\x1b"
+        value = int(code)
+        flags = int(modifier or "1") - 1
+        if flags == 8:
+            return COMMAND_KEYS.get(value, ("ignored-key",))
+        if flags == 4 and (value == 32 or ord("a") <= value <= ord("z")):
+            return chr(value & 31)
+        if flags in (0, 1) and 0 <= value <= 0x10FFFF:
+            return chr(value)
+        return ("ignored-key",)
+
     def read_key(self):
+        while True:
+            key = self.read_terminal_key()
+            if key == ("keyboard-supported",):
+                if self.waiting_for_keys:
+                    self.waiting_for_keys = False
+                    self.extended_keys = True
+                    self.keyboard_mode(True)
+                    self.draw()
+            elif key != ("ignored-key",):
+                return key
+
+    def read_terminal_key(self):
         key = self.screen.get_wch()
         if key != "\x1b":
             return key
@@ -407,17 +459,14 @@ class Editor:
             following = self.screen.get_wch()
             if following == "[":
                 suffix = []
-                for _ in range(8):
+                for _ in range(16):
                     character = self.screen.get_wch()
                     if not isinstance(character, str):
                         return character
                     suffix.append(character)
                     if character.isalpha() or character == "~":
                         break
-                sequence = "".join(suffix)
-                if sequence == "200~":
-                    return ("paste",)
-                return CSI_KEYS.get(sequence, key)
+                return self.decode_csi("".join(suffix))
         except curses.error:
             return key
         finally:
@@ -509,10 +558,15 @@ class Editor:
             self.col = min(self.col, len(self.lines[self.row]))
 
     def loop(self):
+        self.draw()
         self.paste_mode(True)
+        if os.name != "nt":
+            self.waiting_for_keys = True
+            print("\x1b[?u", end="", flush=True)
         try:
             self.read_commands()
         finally:
+            self.keyboard_mode(False)
             self.paste_mode(False)
 
     def read_commands(self):
