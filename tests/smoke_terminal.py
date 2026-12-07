@@ -106,6 +106,12 @@ def main():
             app.sendcontrol("s")
             app.expect_exact("Saved")
             assert source.read_text() == "?"
+            app.send("\x1b[200~\r    code\x1b[201~")
+            app.send("\x1b[1;9D!")
+            app.send("\x1b[1;9D\x1b[1;9D>")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "?\n>    !code"
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")

@@ -495,7 +495,10 @@ class Editor:
                 self.row += 1
                 self.col = 0
         elif key == curses.KEY_HOME:
-            self.col = 0
+            line = self.lines[self.row]
+            content = line.lstrip(" \t")
+            start = len(line) - len(content) if content else 0
+            self.col = 0 if self.col == start else start
         elif key == curses.KEY_END:
             self.col = length
         else:
