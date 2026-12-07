@@ -1,0 +1,56 @@
+name: Publish tested artifacts without macOS 26 retest
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: Run ID of the tagged build with all five platform tests passed
+        type: string
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.build_run }}
+    steps:
+      - name: Verify tag and platform test results
+        id: build
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+          build=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID")
+          tag=$(jq -r '.head_branch' <<<"$build")
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$(jq -r '.path' <<<"$build")" == '.github/workflows/release.yml' ]]
+          [[ "$(gh api "repos/$GH_REPO/git/ref/tags/$tag" --jq .object.sha)"              == "$(jq -r '.head_sha' <<<"$build")" ]]
+          jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?filter=all&per_page=100" --slurp)
+          for target in aarch64-linux aarch64-macos x86_64-linux x86_64-macos x86_64-windows; do
+            jq -e --arg name "Package $target" 'any(.[].jobs[]; .name == $name and .conclusion == "success")' <<<"$jobs"
+          done
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run }}
+          pattern: devterm-*
+          merge-multiple: true
+          path: release
+      - name: Publish verified assets
+        env:
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          cd release
+          assets=(devterm-aarch64-linux devterm-aarch64-macos devterm-x86_64-linux devterm-x86_64-macos devterm-x86_64-windows.exe)
+          for asset in "${assets[@]}"; do test -s "$asset"; done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          printf '%s\n\n%s\n' \
+            '五个平台的打包和编译运行测试已通过。本次跳过了仍在等待 runner 的 Apple Silicon macOS 26 额外复测。' \
+            "构建记录 https://github.com/$GH_REPO/actions/runs/$RUN_ID" > notes.md
+          gh release create "$TAG" "${assets[@]}" SHA256SUMS --verify-tag --generate-notes --notes-file notes.md
