@@ -432,8 +432,8 @@ class Editor:
             return "\x1b"
         value = int(code)
         flags = int(modifier or "1") - 1
-        if flags == 8:
-            return COMMAND_KEYS.get(chr(value), ("ignored-key",)) if value <= 0x10FFFF else ("ignored-key",)
+        if flags == 8 and value <= 0x10FFFF:
+            return COMMAND_KEYS.get(chr(value), ("ignored-key",))
         if flags == 4 and (value == 32 or ord("a") <= value <= ord("z")):
             return chr(value & 31)
         if flags in (0, 1) and 0 <= value <= 0x10FFFF:
@@ -459,6 +459,9 @@ class Editor:
         self.screen.timeout(40)
         try:
             following = self.screen.get_wch()
+            if following == "\x1b":
+                curses.unget_wch(following)
+                return key
             if following == "[":
                 suffix = []
                 for _ in range(16):
