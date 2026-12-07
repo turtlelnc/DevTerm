@@ -19,6 +19,17 @@ from highlight import lex
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 CLOSERS = set(PAIRS.values())
+SELECT_MOTION = {
+    curses.KEY_SLEFT: curses.KEY_LEFT, curses.KEY_SRIGHT: curses.KEY_RIGHT,
+    curses.KEY_SHOME: curses.KEY_HOME, curses.KEY_SEND: curses.KEY_END,
+}
+CSI_KEYS = {
+    "H": curses.KEY_HOME, "F": curses.KEY_END,
+    "1;9D": curses.KEY_HOME, "1;9C": curses.KEY_END,
+    "1;2D": curses.KEY_SLEFT, "1;2C": curses.KEY_SRIGHT,
+    "1;2H": curses.KEY_SHOME, "1;2F": curses.KEY_SEND,
+    "1;10D": curses.KEY_SHOME, "1;10C": curses.KEY_SEND,
+}
 CODE_FILES = C_SOURCES | CPP_SOURCES | {".h", ".hh", ".hpp", ".hxx"}
 PASTE_END = "\x1b[201~"
 
@@ -90,6 +101,7 @@ class Editor:
         self.path, self.lines, self.newline, self.encoding = path, lines, newline, encoding
         self.row = self.col = self.top = self.left = 0
         self.syntax = []
+        self.anchor = None
         self.matches = []
         self.selected = 0
         self.prefix_length = 0
@@ -136,9 +148,13 @@ class Editor:
         self.left = max(0, min(cursor, max(self.left, cursor - room + 1)))
         badge = " *" if self.dirty else ""
         self.bar(0, f" DevTerm  |  {self.path.name}{badge}", span)
+        selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
             screen.addstr(y, 0, f"{self.top + y:>{gutter - 2}}  ", curses.A_DIM)
-            self.paint_line(y, gutter, room, line, self.top + y - 1)
+            index = self.top + y - 1
+            self.paint_line(y, gutter, room, line, index)
+            if selection:
+                self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
         screen.addstr(height - 1, 0, fit(" ^O Open  ^S Save  ^B Build  ^R Run  F6 Settings  F8 Complete  ^Q Quit", 0, span))
         y, x = self.row - self.top + 1, gutter + cursor - self.left
@@ -179,6 +195,38 @@ class Editor:
                 for char in segment:
                     column += width(cells(char, column))
             start = right
+
+    def selection(self):
+        cursor = (self.row, self.col)
+        if self.anchor is not None and self.anchor != cursor:
+            return sorted((self.anchor, cursor))
+        return None
+
+    def paint_selection(self, y, gutter, room, line, row, selection):
+        (first, start), (last, end) = selection
+        if not first <= row <= last:
+            return
+        start = start if row == first else 0
+        selected = line[start:end] if row == last else line[start:] + " "
+        column = 0
+        for char in line[:start]:
+            column += width(cells(char, column))
+        visible = fit(selected, self.left, room, column)
+        if visible:
+            self.screen.addstr(y, gutter + max(0, column - self.left), visible, curses.A_REVERSE)
+
+    def delete_selection(self):
+        selection = self.selection()
+        self.anchor = None
+        if not selection:
+            return False
+        (first, start), (last, end) = selection
+        self.lines[first:last + 1] = [self.lines[first][:start] + self.lines[last][end:]]
+        self.row, self.col = first, start
+        del self.syntax[first:]
+        self.dirty = True
+        self.message = ""
+        return True
 
     def bar(self, row, text, span):
         visible = fit(text, 0, span)
@@ -284,6 +332,7 @@ class Editor:
         source = "".join(char for char in source if char.isprintable() or char in "\t\n")
         if not source:
             return
+        self.delete_selection()
         parts = source.split("\n")
         inserted_rows = len(parts) - 1
         column = len(parts[-1]) if inserted_rows else self.col + len(source)
@@ -312,7 +361,7 @@ class Editor:
     def complete_identifier(self):
         self.matches = []
         self.selected = 0
-        if self.path.suffix not in CODE_FILES:
+        if self.path.suffix not in CODE_FILES or self.selection():
             return
         line = self.lines[self.row]
         self.prefix_length, self.matches = candidates(
@@ -358,16 +407,17 @@ class Editor:
             following = self.screen.get_wch()
             if following == "[":
                 suffix = []
-                for _ in range(4):
+                for _ in range(8):
                     character = self.screen.get_wch()
                     if not isinstance(character, str):
                         return character
                     suffix.append(character)
                     if character.isalpha() or character == "~":
                         break
-                if "".join(suffix) == "200~":
+                sequence = "".join(suffix)
+                if sequence == "200~":
                     return ("paste",)
-                return key
+                return CSI_KEYS.get(sequence, key)
         except curses.error:
             return key
         finally:
@@ -376,6 +426,13 @@ class Editor:
         return bindings.get(following, following)
 
     def edit(self, key):
+        if key in (curses.KEY_BACKSPACE, "\x7f", "\b", curses.KEY_DC):
+            if self.delete_selection():
+                return
+        elif key == curses.KEY_ENTER or (
+            isinstance(key, str) and (key.isprintable() or key in "\t\r\n")
+        ):
+            self.delete_selection()
         changed_row = self.row
         line = self.lines[self.row]
         before, after = line[:self.col], line[self.col:]
@@ -494,8 +551,19 @@ class Editor:
                     self.settings()
                 except (OSError, ValueError) as error:
                     self.message = f"Settings: {error}"
+            elif key in SELECT_MOTION:
+                if self.anchor is None:
+                    self.anchor = (self.row, self.col)
+                self.move(SELECT_MOTION[key])
             elif key in motion:
-                self.move(key)
+                selection = self.selection()
+                self.anchor = None
+                if selection and key in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                    self.row, self.col = selection[key == curses.KEY_RIGHT]
+                else:
+                    self.move(key)
+            elif key == "\x1b":
+                self.anchor = None
             else:
                 self.edit(key)
                 if isinstance(key, str) and (key.isalnum() or key in "_#<\""):

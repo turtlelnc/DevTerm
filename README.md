@@ -33,6 +33,9 @@ python3 devterm.py --run devterm.json
 | 编译设置 | ⌘, | F6 |
 | 补全标识符 | | Ctrl+Space 或 F8 |
 | 打开文件 | | Ctrl+O |
+| 向左或向右扩选 | | Shift+← / Shift+→ |
+| 跳到行首或行尾 | ⌘← / ⌘→ | Home / End |
+| 选到行首或行尾 | ⌘Shift+← / ⌘Shift+→ | Shift+Home / Shift+End |
 | 退出 | | Ctrl+Q |
 
 终端应用通常会在 DevTerm 收到按键之前处理 Command 组合键。在 iTerm2 的 **Settings → Profiles → Keys → Key Mappings** 为 DevTerm 使用的配置添加以下映射。每项选择 **Send Hex Code**，输入对应的字节。
@@ -43,6 +46,12 @@ python3 devterm.py --run devterm.json
 | ⌘R | `0x1b 0x72` |
 | ⌘S | `0x1b 0x73` |
 | ⌘, | `0x1b 0x2c` |
+| ⌘← | `0x1b 0x5b 0x48` |
+| ⌘→ | `0x1b 0x5b 0x46` |
+| ⌘Shift+← | `0x1b 0x5b 0x31 0x3b 0x32 0x48` |
+| ⌘Shift+→ | `0x1b 0x5b 0x31 0x3b 0x32 0x46` |
+
+输入、粘贴或删除会替换或移除选中的文字。单独按 Esc 可清除选区。
 
 如果逗号组合键被全局设置占用，可使用 F6。终端配置也可以先将自己的同名绑定改到其他组合键，再使用上表的应用绑定。
 

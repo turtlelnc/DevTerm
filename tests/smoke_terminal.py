@@ -87,6 +87,27 @@ def main():
             assert source.read_text().endswith('capacity\n#include ""')
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "selection.txt"
+        source.write_text("alpha\nbeta", encoding="utf-8")
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=10) as app:
+            app.expect_exact("Opened")
+            app.send("\x1b[F\x1b[1;2D\x1b[1;2D")
+            app.send("XX")
+            app.send("\x1b[1;9D\x1b[1;2F\x7f")
+            app.send("\x1b[1;2C\x1b[1;2C")
+            app.send("\x1b[200~Z\x1b[201~")
+            app.send("\x1b[1;9C!")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "Zeta!"
+            app.send("\x1b[1;10D?")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "?"
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 
