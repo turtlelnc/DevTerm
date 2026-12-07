@@ -5,14 +5,23 @@ import curses
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import tempfile
 import unicodedata
 
-from devterm_build import BuildError, CONFIG, build, default_config, project_file, run
-from highlight import lex
+from devterm_build import (
+    BuildError, CONFIG, CPP_SOURCES, C_SOURCES, build, default_config, project_file, run,
+)
+from highlight import KEYWORDS, lex
+
+PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
+CLOSERS = set(PAIRS.values())
+IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*")
+CODE_FILES = C_SOURCES | CPP_SOURCES | {".h", ".hh", ".hpp", ".hxx"}
+PASTE_END = "\x1b[201~"
 
 
 def cells(character, column):
@@ -127,7 +136,7 @@ class Editor:
             screen.addstr(y, 0, f"{self.top + y:>{gutter - 2}}  ", curses.A_DIM)
             self.paint_line(y, gutter, room, line, self.top + y - 1)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
-        screen.addstr(height - 1, 0, fit(" ^O Open  ^S Save  ^B Build  ^R Run  F6 Settings  ^Q Quit", 0, span))
+        screen.addstr(height - 1, 0, fit(" ^O Open  ^S Save  ^B Build  ^R Run  F6 Settings  F8 Complete  ^Q Quit", 0, span))
         screen.move(self.row - self.top + 1, gutter + cursor - self.left)
         screen.refresh()
 
@@ -161,8 +170,10 @@ class Editor:
             self.bar(height - 1, visible, span)
             self.screen.move(height - 1, min(width(visible), span))
             self.screen.refresh()
-            key = self.screen.get_wch()
-            if key in ("\n", "\r", curses.KEY_ENTER):
+            key = self.read_key()
+            if key == ("paste",):
+                value += "".join(char for char in self.read_paste() if char.isprintable())
+            elif key in ("\n", "\r", curses.KEY_ENTER):
                 return value
             if key in ("\x1b", "\x03"):
                 return ""
@@ -199,6 +210,7 @@ class Editor:
             return
 
         curses.def_prog_mode()
+        self.paste_mode(False)
         curses.endwin()
         try:
             if execute:
@@ -218,7 +230,89 @@ class Editor:
             except (EOFError, KeyboardInterrupt):
                 pass
             curses.reset_prog_mode()
+            self.paste_mode(True)
             self.screen.clearok(True)
+
+    def paste_mode(self, enabled):
+        if os.name != "nt":
+            print("\x1b[?2004h" if enabled else "\x1b[?2004l", end="", flush=True)
+
+    def read_paste(self):
+        characters = []
+        while True:
+            key = self.screen.get_wch()
+            if isinstance(key, str):
+                characters.append(key)
+                if characters[-len(PASTE_END):] == list(PASTE_END):
+                    return "".join(characters[:-len(PASTE_END)])
+
+    def insert_paste(self, text):
+        source = text.replace("\r\n", "\n").replace("\r", "\n")
+        source = "".join(char for char in source if char.isprintable() or char in "\t\n")
+        if not source:
+            return
+        parts = source.split("\n")
+        inserted_rows = len(parts) - 1
+        column = len(parts[-1]) if inserted_rows else self.col + len(source)
+        line = self.lines[self.row]
+        parts[0] = line[:self.col] + parts[0]
+        parts[-1] += line[self.col:]
+        self.lines[self.row:self.row + 1] = parts
+        del self.syntax[self.row:]
+        self.row += inserted_rows
+        self.col = column
+        self.dirty = True
+        self.message = ""
+
+    def code_context(self, line, column):
+        previous_state = self.syntax[self.row - 1][1] if self.row else None
+        spans, state = lex(line, previous_state)
+        if state and column == len(line):
+            return False
+        for start, end, style in spans:
+            if style in {"comment", "string"} and start < column < end:
+                return False
+            if style == "comment" and column == end and line[start:start + 2] == "//":
+                return False
+        return True
+
+    def complete_identifier(self):
+        line = self.lines[self.row]
+        if self.path.suffix not in CODE_FILES or not self.code_context(line, self.col):
+            return
+        if self.col < len(line) and (line[self.col].isalnum() or line[self.col] == "_"):
+            return
+        before = line[:self.col]
+        prefix = next((match[0] for match in IDENTIFIER.finditer(before)
+                       if match.end() == len(before)), "")
+        if not prefix:
+            self.message = "Type the start of a C/C++ identifier before completing"
+            return
+        candidates = KEYWORDS.union(word for row in self.lines for word in IDENTIFIER.findall(row))
+        matches = sorted(word for word in candidates if word.startswith(prefix) and word != prefix)
+        if not matches:
+            self.message = "No completions"
+            return
+        shared = os.path.commonprefix(matches)
+        if shared != prefix:
+            self.insert_paste(shared[len(prefix):])
+        if len(matches) > 1:
+            self.message = "Matches: " + "  ".join(matches[:8])
+
+    def new_line(self, before, after, smart):
+        indent = before[:len(before) - len(before.lstrip(" \t"))]
+        lines = [before, indent + after]
+        cursor_indent = indent
+        if smart and before.rstrip().endswith("{"):
+            unit = "\t" if "\t" in indent else " " * 4
+            cursor_indent += unit
+            if after.lstrip().startswith("}"):
+                lines = [before.rstrip(), cursor_indent, indent + after.lstrip()]
+            else:
+                lines[1] = cursor_indent + after
+        self.lines[self.row:self.row + 1] = lines
+        self.row += 1
+        self.col = len(cursor_indent)
 
     def read_key(self):
         key = self.screen.get_wch()
@@ -227,6 +321,18 @@ class Editor:
         self.screen.timeout(40)
         try:
             following = self.screen.get_wch()
+            if following == "[":
+                suffix = []
+                for _ in range(4):
+                    character = self.screen.get_wch()
+                    if not isinstance(character, str):
+                        return character
+                    suffix.append(character)
+                    if character.isalpha() or character == "~":
+                        break
+                if "".join(suffix) == "200~":
+                    return ("paste",)
+                return key
         except curses.error:
             return key
         finally:
@@ -238,13 +344,15 @@ class Editor:
         changed_row = self.row
         line = self.lines[self.row]
         before, after = line[:self.col], line[self.col:]
+        is_code = self.path.suffix in CODE_FILES
         if key in ("\n", "\r", curses.KEY_ENTER):
-            indent = before[:len(before) - len(before.lstrip(" \t"))]
-            self.lines[self.row:self.row + 1] = [before, indent + after]
-            self.row += 1
-            self.col = len(indent)
+            smart = is_code and self.code_context(line, len(before.rstrip()))
+            self.new_line(before, after, smart)
         elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
             if self.col:
+                if (is_code and PAIRS.get(before[-1]) == after[:1]
+                        and self.code_context(line, self.col - 1)):
+                    after = after[1:]
                 self.lines[self.row] = before[:-1] + after
                 self.col -= 1
             elif self.row:
@@ -262,8 +370,18 @@ class Editor:
             else:
                 return
         elif isinstance(key, str) and (key.isprintable() or key == "\t"):
-            self.lines[self.row] = before + key + after
-            self.col += len(key)
+            escaped_quote = key in {"'", '"'} and (len(before) - len(before.rstrip("\\"))) % 2
+            if is_code and key in CLOSERS and after.startswith(key) and not escaped_quote:
+                self.col += 1
+                return
+            closing = ""
+            if (is_code and key in PAIRS and not escaped_quote
+                    and (not after or after[0].isspace() or after[0] in ")]};,")
+                    and (key != "'" or not before or not before[-1].isalnum())
+                    and self.code_context(line, self.col)):
+                closing = PAIRS[key]
+            self.lines[self.row] = before + key + closing + after
+            self.col += 1
         else:
             return
         del self.syntax[min(changed_row, self.row):]
@@ -296,12 +414,21 @@ class Editor:
             self.col = min(self.col, len(self.lines[self.row]))
 
     def loop(self):
+        self.paste_mode(True)
+        try:
+            self.read_commands()
+        finally:
+            self.paste_mode(False)
+
+    def read_commands(self):
         motion = {curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_UP, curses.KEY_DOWN,
                   curses.KEY_HOME, curses.KEY_END, curses.KEY_PPAGE, curses.KEY_NPAGE}
         while True:
             self.draw()
             key = self.read_key()
-            if key == "\x11":
+            if key == ("paste",):
+                self.insert_paste(self.read_paste())
+            elif key == "\x11":
                 if self.confirm_leave():
                     return
             elif key == "\x0f":
@@ -316,6 +443,8 @@ class Editor:
                 self.save()
             elif key in (curses.KEY_F5, curses.KEY_F9, "\x02", "\x12"):
                 self.compile(execute=key in (curses.KEY_F5, "\x12"))
+            elif key in ("\0", curses.KEY_F8):
+                self.complete_identifier()
             elif key == curses.KEY_F6:
                 try:
                     self.settings()

@@ -46,7 +46,23 @@ def main():
             app.close()
             assert app.exitstatus == 0
             assert "broken" not in source.read_text()
-    print("Terminal shortcut, settings, build, and run checks passed.")
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "pairs.cpp"
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=120) as app:
+            app.expect_exact("New file")
+            app.send("if(x){\rwchar_\x1b[19~ value;")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "if(x){\n    wchar_t value;\n}"
+            app.send("\r// { pairs?\r")
+            app.send("\x1b[200~int k[] = {\n  42,\n};\x1b[201~")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "if(x){\n    wchar_t value;\n    // { pairs?\n    int k[] = {\n  42,\n};\n}"
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
+    print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 
 if __name__ == "__main__":
