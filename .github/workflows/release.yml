@@ -51,9 +51,29 @@ jobs:
           path: ${{ env.BINARY }}
           if-no-files-found: error
 
+  macos-26:
+    name: Test Apple Silicon package on macOS 26
+    needs: package
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: devterm-aarch64-macos
+      - name: Verify macOS version and run the packaged compiler
+        run: |
+          sw_vers
+          test "$(sw_vers -productVersion | cut -d. -f1)" = 26
+          chmod +x devterm-aarch64-macos
+          env -u SDKROOT -u DEVELOPER_DIR python tests/smoke_build.py "$PWD/devterm-aarch64-macos"
+
   release:
     if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    needs: package
+    needs: [package, macos-26]
     runs-on: ubuntu-22.04
     permissions:
       contents: write

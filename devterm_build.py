@@ -1,6 +1,7 @@
 """Project configuration, bundled toolchain, and shared build command."""
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import shutil
@@ -109,7 +110,13 @@ def bundled_compiler():
 
 def driver(zig, cpp):
     if zig:
-        target = ["-target", "x86_64-windows-gnu"] if os.name == "nt" else []
+        target = []
+        if sys.platform == "darwin":
+            # Use the deployment target covered by Zig's bundled macOS system libraries.
+            architecture = {"arm64": "aarch64", "x86_64": "x86_64"}[platform.machine()]
+            target = ["-target", f"{architecture}-macos.15.0"]
+        elif os.name == "nt":
+            target = ["-target", "x86_64-windows-gnu"]
         return [zig, "c++" if cpp else "cc", *target]
     name = "g++" if cpp else "gcc"
     compiler = shutil.which(name)
