@@ -32,7 +32,7 @@ python3 devterm.py --run devterm.json
 | 保存 | ⌘S | Ctrl+S |
 | 编译设置 | ⌘, | F6 |
 | 补全标识符 | | Ctrl+Space 或 F8 |
-| 打开文件 | | Ctrl+O |
+| 打开文件 | ⌘O | Ctrl+O |
 | 向左或向右扩选 | | Shift+← / Shift+→ |
 | 跳到行首或行尾 | ⌘← / ⌘→ | Home / End |
 | 选到行首或行尾 | ⌘Shift+← / ⌘Shift+→ | Shift+Home / Shift+End |
@@ -45,6 +45,7 @@ DevTerm 启动时会检测终端的扩展键盘协议，在支持的终端中自
 | ⌘B | `0x1b 0x62` |
 | ⌘R | `0x1b 0x72` |
 | ⌘S | `0x1b 0x73` |
+| ⌘O | `0x1b 0x6f` |
 | ⌘, | `0x1b 0x2c` |
 | ⌘← | `0x1b 0x5b 0x48` |
 | ⌘→ | `0x1b 0x5b 0x46` |

@@ -33,7 +33,9 @@ CSI_KEYS = {
     "1;2H": curses.KEY_SHOME, "1;2F": curses.KEY_SEND,
     "1;10D": curses.KEY_SHOME, "1;10C": curses.KEY_SEND,
 }
-COMMAND_KEYS = {ord("b"): "\x02", ord("r"): "\x12", ord("s"): "\x13", ord(","): curses.KEY_F6}
+COMMAND_KEYS = {
+    "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", ",": curses.KEY_F6,
+}
 CODE_FILES = C_SOURCES | CPP_SOURCES | {".h", ".hh", ".hpp", ".hxx"}
 PASTE_END = "\x1b[201~"
 
@@ -163,7 +165,7 @@ class Editor:
                 self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
         if self.extended_keys and sys.platform == "darwin":
-            hints = " ⌘B Build  ⌘R Run  ⌘S Save  ⌘, Settings  F8 Complete  ^O Open  ^Q Quit"
+            hints = " ⌘B Build  ⌘R Run  ⌘S Save  ⌘, Settings  F8 Complete  ⌘O Open  ^Q Quit"
         else:
             hints = " ^B Build  ^R Run  ^S Save  F6 Settings  F8 Complete  ^O Open  ^Q Quit"
         screen.addstr(height - 1, 0, fit(hints, 0, span))
@@ -431,7 +433,7 @@ class Editor:
         value = int(code)
         flags = int(modifier or "1") - 1
         if flags == 8:
-            return COMMAND_KEYS.get(value, ("ignored-key",))
+            return COMMAND_KEYS.get(chr(value), ("ignored-key",)) if value <= 0x10FFFF else ("ignored-key",)
         if flags == 4 and (value == 32 or ord("a") <= value <= ord("z")):
             return chr(value & 31)
         if flags in (0, 1) and 0 <= value <= 0x10FFFF:
@@ -471,8 +473,7 @@ class Editor:
             return key
         finally:
             self.screen.timeout(-1)
-        bindings = {"b": "\x02", "r": "\x12", "s": "\x13", ",": curses.KEY_F6}
-        return bindings.get(following, following)
+        return COMMAND_KEYS.get(following, following)
 
     def edit(self, key):
         if key in (curses.KEY_BACKSPACE, "\x7f", "\b", curses.KEY_DC):
