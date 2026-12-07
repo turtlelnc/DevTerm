@@ -40,6 +40,17 @@ def main():
         assert result.returncode == 0 and "DEVTERM-MIXED-43" in result.stdout, result
         executable = folder / ".devterm" / "build" / ("smoke.exe" if os.name == "nt" else "smoke")
         assert executable.is_file()
+        standalone_dir = folder / "Downloads" / "tx"
+        standalone_dir.mkdir(parents=True)
+        standalone = standalone_dir / "codex_sig_fixed.cpp"
+        standalone.write_text('#include <cstdio>\nint main() { std::puts("STANDALONE-OK"); }\n',
+                              encoding="utf-8")
+        result = subprocess.run([*command, "--run", str(standalone)], cwd=folder, env=env,
+                                capture_output=True, text=True, timeout=600, input="1\n")
+        assert result.returncode == 0 and "STANDALONE-OK" in result.stdout, result
+        assert "DEVTERM-MIXED" not in result.stdout and str(standalone.resolve()) in result.stdout, result
+        filename = standalone.stem + (".exe" if os.name == "nt" else "")
+        assert (standalone_dir / ".devterm" / "build" / filename).is_file()
         cpp.write_text("this will not compile\n", encoding="utf-8")
         failure = subprocess.run([*command, "--run", str(config)], cwd=folder, env=env,
                                  capture_output=True, text=True, timeout=600)

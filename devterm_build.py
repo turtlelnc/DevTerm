@@ -15,6 +15,7 @@ CONFIG = "devterm.json"
 VERSION = "0.15.2"
 C_SOURCES = {".c"}
 CPP_SOURCES = {".C", ".cpp", ".cc", ".cxx"}
+HEADERS = {".h", ".hh", ".hpp", ".hxx"}
 FIELDS = {"sources", "name", "c_flags", "cpp_flags", "link_flags"}
 
 
@@ -41,7 +42,10 @@ def default_config(source):
 
 
 def read_config(source):
-    config_path = source if source.name == CONFIG else project_file(source)
+    explicit = source.name == CONFIG
+    config_path = source if explicit else project_file(source)
+    root = source.parent
+    sources = [source.resolve()]
     settings = default_config(source)
     if config_path.exists():
         try:
@@ -50,23 +54,31 @@ def read_config(source):
             raise BuildError(f"{config_path}: {error}") from error
         if not isinstance(loaded, dict) or loaded.keys() - FIELDS or "sources" not in loaded:
             raise BuildError(f"{config_path}: expected sources and optional name, c_flags, cpp_flags, link_flags")
-        settings.update(loaded)
-    elif source.name == CONFIG:
+        entries = loaded["sources"]
+        if not isinstance(entries, list) or not all(
+            isinstance(entry, str) and entry and "\0" not in entry for entry in entries
+        ):
+            raise BuildError(f"{config_path}: sources must be an array of nonempty strings")
+        listed = [(config_path.parent / entry).resolve() for entry in entries]
+        if explicit or source.suffix in HEADERS or sources[0] in listed:
+            settings.update(loaded)
+            root = config_path.parent
+            sources = listed
+    elif explicit:
         raise BuildError(f"Save {config_path} before building")
     name = settings["name"]
     if not isinstance(name, str) or not re.fullmatch(r"[\w-]+", name):
         raise BuildError("Project name must contain only letters, numbers, underscores or hyphens")
-    for field in ("sources", "c_flags", "cpp_flags", "link_flags"):
+    for field in ("c_flags", "cpp_flags", "link_flags"):
         values = settings[field]
         if not isinstance(values, list) or not all(isinstance(v, str) and v and "\0" not in v for v in values):
             raise BuildError(f"{field} must be an array of nonempty strings")
-    sources = [(config_path.parent / entry).resolve() for entry in settings["sources"]]
     if not sources or len(sources) != len(set(sources)):
         raise BuildError("List at least one source file and list each file once")
     for entry in sources:
         if entry.suffix not in C_SOURCES | CPP_SOURCES or not entry.is_file():
             raise BuildError(f"Expected an existing C or C++ source file: {entry}")
-    return config_path.parent, settings, sources
+    return root, settings, sources
 
 
 def bundled_compiler():
@@ -138,7 +150,8 @@ def build(source):
     output.mkdir(parents=True, exist_ok=True)
     filename = settings["name"] + (".exe" if os.name == "nt" else "")
     executable = output / filename
-    print(f"Building {settings['name']} ({len(sources)} source file(s))…", flush=True)
+    print(f"Building {settings['name']} ({len(sources)} source file(s))…")
+    print("Sources:", *(str(entry) for entry in sources), sep="\n  ", flush=True)
     with tempfile.TemporaryDirectory(dir=output) as work:
         objects = []
         uses_cpp = False

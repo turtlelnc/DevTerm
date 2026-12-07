@@ -13,7 +13,7 @@ import tempfile
 import unicodedata
 
 from devterm_build import (
-    BuildError, CONFIG, CPP_SOURCES, C_SOURCES, build, default_config, project_file, run,
+    BuildError, CONFIG, CPP_SOURCES, C_SOURCES, HEADERS, build, default_config, project_file, run,
 )
 from completion import candidates
 from highlight import lex
@@ -36,7 +36,7 @@ CSI_KEYS = {
 COMMAND_KEYS = {
     "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", ",": curses.KEY_F6,
 }
-CODE_FILES = C_SOURCES | CPP_SOURCES | {".h", ".hh", ".hpp", ".hxx"}
+CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
 PASTE_END = "\x1b[201~"
 
 
