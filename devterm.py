@@ -124,7 +124,81 @@ class Editor:
         self.selected = 0
         self.prefix_length = 0
         self.dirty = False
-        self.message = "Opened" if path.exists() else "New file"
+        if path.exists():
+            self.message = "Opened empty file" if lines == [""] else "Opened"
+        else:
+            self.message = "New file"
+
+    def choose_file(self):
+        if sys.platform != "darwin":
+            self.open_prompt()
+            return
+
+        script = (
+            'on run argv\n'
+            'try\n'
+            'if (count of argv) > 0 then\n'
+            'set startFolder to (POSIX file (item 1 of argv)) as alias\n'
+            'set selectedFile to choose file with prompt "Open in DevTerm" default location startFolder\n'
+            'else\n'
+            'set selectedFile to choose file with prompt "Open in DevTerm"\n'
+            'end if\n'
+            'return POSIX path of selectedFile\n'
+            'on error number -128\n'
+            'return ""\n'
+            'end try\n'
+            'end run'
+        )
+        command = ["/usr/bin/osascript", "-e", script]
+        if self.path.parent.is_dir():
+            command.extend(("--", str(self.path.parent)))
+        try:
+            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, encoding="utf-8", check=True)
+        except (OSError, subprocess.CalledProcessError):
+            self.open_prompt()
+            return
+        name = result.stdout.removesuffix("\n")
+        if name:
+            try:
+                self.open(Path(name))
+            except (OSError, RuntimeError, ValueError) as error:
+                self.message = f"Open failed: {error}"
+
+    def open_prompt(self):
+        name = self.prompt("Open file (Esc to cancel): ")
+        if name is None or not name.strip():
+            return
+
+        stripped = name.strip()
+        forms = [name, stripped]
+        if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in "'\"":
+            forms.append(stripped[1:-1])
+        if os.name != "nt":
+            try:
+                words = shlex.split(stripped)
+            except ValueError:
+                words = []
+            if len(words) == 1:
+                forms.append(words[0])
+
+        try:
+            for form in dict.fromkeys(forms):
+                path = Path(form).expanduser()
+                candidates = (path,) if path.is_absolute() else (path, self.path.parent / path)
+                for candidate in candidates:
+                    if candidate.exists() or candidate.resolve() in self.buffers:
+                        self.open(candidate)
+                        return
+
+            path = Path(forms[-1]).expanduser().absolute()
+            answer = self.prompt(f"File not found. Create {path.name}? [y/N] ")
+            if (answer or "").casefold() == "y":
+                self.open(path)
+            else:
+                self.message = f"File not found: {path}"
+        except (OSError, RuntimeError, ValueError) as error:
+            self.message = f"Open failed: {error}"
 
     def remember_buffer(self):
         if hasattr(self, "path"):
@@ -706,12 +780,9 @@ class Editor:
             elif key in ("\x06", curses.KEY_F3):
                 self.find(again=key == curses.KEY_F3)
             elif key == "\x0f":
-                name = self.prompt("Open file (Esc to cancel): ")
-                if name:
-                    try:
-                        self.open(Path(name))
-                    except (OSError, ValueError) as error:
-                        self.message = f"Open failed: {error}"
+                self.choose_file()
+            elif key == curses.KEY_F2:
+                self.open_prompt()
             elif key == "\x13":
                 self.save()
             elif key == "\x03":
