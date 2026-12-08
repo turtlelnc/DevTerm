@@ -81,7 +81,7 @@ def read_config(source):
     return root, settings, sources
 
 
-def bundled_compiler():
+def bundled_compiler(*, quiet=False):
     bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
     archives = list(bundle.glob("zig-*" + VERSION + ".*")) if getattr(sys, "frozen", False) else []
     if not archives:
@@ -101,7 +101,8 @@ def bundled_compiler():
     executable = "zig.exe" if os.name == "nt" else "zig"
     if not (destination / executable).is_file():
         cache.mkdir(parents=True, exist_ok=True)
-        print(f"Installing the bundled Zig {VERSION} toolchain into {cache}…", flush=True)
+        if not quiet:
+            print(f"Installing the bundled Zig {VERSION} toolchain into {cache}…", flush=True)
         with tempfile.TemporaryDirectory(dir=cache) as staging:
             if archive.suffix == ".zip":
                 with zipfile.ZipFile(archive) as package:

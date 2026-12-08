@@ -143,6 +143,27 @@ def main():
             app.send("\x1b[113;5u")
             app.expect_exact("\x1b[<1u")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "imports.cpp"
+        header = source.with_name("acme.hpp")
+        nested = source.with_name("nested.hpp")
+        header.write_text('#include "nested.hpp"\nint acme_call();\n', encoding="utf-8")
+        nested.write_text("int acme_count;\n", encoding="utf-8")
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=15) as app:
+            app.expect_exact("New file")
+            app.send('#include "acme.hpp"\racme_')
+            app.expect_exact("fn  acme_call")
+            app.expect_exact("var  acme_count")
+            app.send("\t")
+            app.send("\x1b[1;10D")
+            app.send("\x1bc")
+            app.expect_exact("\x1b]52;c;YWNtZV9jYWxs\x07")
+            app.sendcontrol("s")
+            app.expect_exact("aved")
+            assert source.read_text() == '#include "acme.hpp"\nacme_call'
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 

@@ -1,5 +1,10 @@
 """Prefix completion for C and C++ source buffers."""
+from functools import lru_cache
+from pathlib import Path
 import re
+import subprocess
+
+from devterm_build import BuildError, C_SOURCES, bundled_compiler, driver, read_config
 
 from highlight import KEYWORDS, lex
 
@@ -12,14 +17,8 @@ DECLARATION = re.compile(
     r'([A-Za-z_]\w*)\s*(?=[(=;,)[{}])'
 )
 NON_TYPES = {"return", "throw", "else", "case", "goto", "new", "delete"}
-HEADERS = (
-    "algorithm", "array", "chrono", "cmath", "cstddef", "cstdint", "cstdio",
-    "cstdlib", "cstring", "fstream", "functional", "iostream", "iterator",
-    "limits", "map", "memory", "numeric", "optional", "queue", "set", "span",
-    "sstream", "stack", "string", "string_view", "tuple", "unordered_map",
-    "unordered_set", "utility", "vector", "assert.h", "ctype.h", "math.h",
-    "stddef.h", "stdint.h", "stdio.h", "stdlib.h", "string.h",
-)
+IMPORT = re.compile(r'^\s*#\s*include\s*(?:<([^>]+)>|"([^"]+)")')
+TYPE = re.compile(r"\b(?:class|struct|enum(?:\s+class)?|union)\s+([A-Za-z_]\w*)")
 DIRECTIVES = {
     "include": (('include <header>', 'include <', '>'),
                 ('include "header"', 'include "', '"')),
@@ -32,24 +31,115 @@ DIRECTIVES = {
 
 
 def symbols(lines):
+    return {name: kind for name, (kind, _) in declarations(lines).items()}
+
+
+def declarations(lines):
     state = None
     result = {}
-    for line in lines:
+    for row, line in enumerate(lines):
         spans, state = lex(line, state)
         code = list(line)
         for start, end, kind in spans:
             if kind in {"comment", "string", "directive"}:
                 code[start:end] = " " * (end - start)
         code = "".join(code)
+        for match in TYPE.finditer(code):
+            result[match[1]] = ("type", row)
         for match in DECLARATION.finditer(code):
             name = match[1]
             declaration = code[match.start():match.start(1)]
             if name not in KEYWORDS and not NON_TYPES.intersection(declaration.split()):
-                result[name] = "fn" if code[match.end():].startswith("(") else "var"
+                result[name] = ("fn" if code[match.end():].startswith("(") else "var", row)
     return result
 
 
-def candidates(before, after, path, lines, in_code):
+@lru_cache(maxsize=24)
+def compiler_includes(root, flags, cpp):
+    try:
+        command = driver(bundled_compiler(quiet=True), cpp)
+        result = subprocess.run(
+            [*command, *flags, "-E", "-v", "-x", "c++" if cpp else "c", "-"],
+            cwd=root, input="", capture_output=True, text=True, errors="replace", timeout=8,
+        )
+    except (BuildError, OSError, subprocess.TimeoutExpired):
+        return ()
+    _, _, search = result.stderr.partition("search starts here:")
+    return tuple(
+        Path(line.strip()) for line in search.split("End of search list.")[0].splitlines()
+        if line.startswith(" ") and Path(line.strip()).is_dir()
+    )
+
+
+def include_roots(path):
+    cpp = path.suffix not in C_SOURCES
+    try:
+        root, settings, _ = read_config(path)
+    except (BuildError, OSError):
+        return compiler_includes(path.parent, (), cpp)
+    args = iter(settings["cpp_flags" if cpp else "c_flags"])
+    flags = []
+    options = ("-I", "-isystem", "-iquote", "-idirafter", "--sysroot")
+    for arg in args:
+        if arg in options:
+            value = next(args, "")
+            if value:
+                flags.extend((arg, value))
+        elif arg.startswith(options):
+            flags.append(arg)
+    return compiler_includes(root, tuple(flags), cpp)
+
+
+def imports(lines):
+    state = None
+    for line in lines:
+        if state is None and (match := IMPORT.match(line)):
+            yield (match[1] or match[2], match[2] is not None)
+        _, state = lex(line, state)
+
+
+@lru_cache(maxsize=2048)
+def scan_header(path, modified, size):
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return {}, ()
+    return symbols(lines), tuple(imports(lines))
+
+
+@lru_cache(maxsize=32)
+def imported_symbols(references, folder, roots):
+    pending = [(name, quoted, folder) for name, quoted in reversed(references)]
+    visited = set()
+    result = {}
+    while pending and len(visited) < 512:
+        name, quoted, parent = pending.pop()
+        directories = (parent, *roots) if quoted else roots
+        for directory in directories:
+            try:
+                path = (directory / name).resolve()
+                info = path.stat()
+                if not path.is_file():
+                    continue
+            except OSError:
+                continue
+            if path in visited:
+                break
+            visited.add(path)
+            if info.st_size <= 1_000_000:
+                names, nested = scan_header(path, info.st_mtime_ns, info.st_size)
+                result.update(names)
+                pending.extend((child, is_quoted, path.parent) for child, is_quoted in reversed(nested))
+            break
+    return result
+
+
+def header_symbols(path, lines):
+    references = tuple(imports(lines)) if any("include" in line for line in lines) else ()
+    return imported_symbols(references, path.parent, include_roots(path)) if references else {}
+
+
+def candidates(before, after, path, lines, in_code, row, recent):
     directive = DIRECTIVE.fullmatch(before)
     if directive:
         prefix = directive[1]
@@ -58,24 +148,41 @@ def candidates(before, after, path, lines, in_code):
     include = INCLUDE.fullmatch(before)
     if include:
         delimiter, prefix = include.groups()
-        if delimiter == "<":
-            headers, closing = HEADERS, ">"
-        else:
-            parent, separator, _ = prefix.rpartition("/")
+        closing = ">" if delimiter == "<" else '"'
+        roots = include_roots(path)
+        if delimiter == '"':
+            roots = (path.parent, *roots)
+        parent, separator, _ = prefix.rpartition("/")
+        headers = set()
+        for root in roots:
             try:
-                headers = sorted((parent + separator) + entry.name
-                                 for entry in (path.parent / parent).iterdir()
-                                 if entry.suffix in {".h", ".hpp", ".hh", ".hxx"})
+                for entry in (root / parent).iterdir():
+                    name = parent + separator + entry.name
+                    if name.startswith(prefix) and not entry.name.startswith((".", "__")):
+                        headers.add(name + "/" if entry.is_dir() else name)
             except OSError:
-                headers = []
-            closing = '"'
-        return len(prefix), [(name, "hdr", name, "" if after.startswith(closing) else closing)
-                             for name in headers if name.startswith(prefix)]
+                continue
+        return len(prefix), [(name, "dir" if name.endswith("/") else "hdr", name,
+                              "" if name.endswith("/") or after.startswith(closing) else closing)
+                             for name in sorted(headers, key=lambda name: (len(name), name))]
     prefix = PREFIX.search(before)
     if not in_code or not prefix or (after and (after[0].isalnum() or after[0] == "_")):
         return 0, []
     word = prefix[0]
+    local = declarations(lines)
+    imported = header_symbols(path, lines)
     names = dict.fromkeys(KEYWORDS, "kw")
-    names.update(symbols(lines))
-    return len(word), [(name, names[name], name, "") for name in sorted(names)
-                       if name.startswith(word) and name != word]
+    names.update(imported)
+    names.update((name, item[0]) for name, item in local.items())
+    qualified = before[:prefix.start()].endswith("::")
+
+    def rank(name):
+        location = local.get(name, ("", row))[1]
+        if qualified:
+            origin = 0 if name in imported else 1
+        else:
+            origin = 0 if name in local and location <= row else 1 if name in local else 2 if name in imported else 3
+        return origin, -recent.get(name, 0), abs(row - location), len(name), name
+
+    matches = (name for name in names if name.startswith(word) and name != word and not name.startswith("__"))
+    return len(word), [(name, names[name], name, "") for name in sorted(matches, key=rank)]

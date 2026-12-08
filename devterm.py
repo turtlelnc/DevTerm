@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """A small full-screen terminal editor for single-file C and C++ programs."""
 import argparse
+import base64
 import curses
 import json
 import os
@@ -15,7 +16,7 @@ import unicodedata
 from devterm_build import (
     BuildError, CONFIG, CPP_SOURCES, C_SOURCES, HEADERS, build, default_config, project_file, run,
 )
-from completion import candidates
+from completion import IMPORT, candidates, header_symbols, imported_symbols
 from highlight import lex
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
@@ -34,7 +35,7 @@ CSI_KEYS = {
     "1;10D": curses.KEY_SHOME, "1;10C": curses.KEY_SEND,
 }
 COMMAND_KEYS = {
-    "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", ",": curses.KEY_F6,
+    "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", ",": curses.KEY_F6,
 }
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
 PASTE_END = "\x1b[201~"
@@ -85,6 +86,7 @@ class Editor:
     def __init__(self, screen, path):
         self.screen = screen
         self.settings_source = None
+        self.completion_history = {}
         self.extended_keys = False
         self.waiting_for_keys = False
         self.open(path)
@@ -135,6 +137,8 @@ class Editor:
                 temporary.unlink(missing_ok=True)
         self.dirty = False
         self.message = "Saved"
+        if self.path.suffix in HEADERS:
+            imported_symbols.cache_clear()
         return True
 
     def draw(self):
@@ -165,9 +169,9 @@ class Editor:
                 self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
         if self.extended_keys and sys.platform == "darwin":
-            hints = " ⌘B Build  ⌘R Run  ⌘S Save  ⌘, Settings  F8 Complete  ⌘O Open  ^Q Quit"
+            hints = " ⌘B Build  ⌘R Run  ⌘S Save  ⌘, Settings  F8 Complete  ⌘O Open  ⌘C Copy  ^Q Quit"
         else:
-            hints = " ^B Build  ^R Run  ^S Save  F6 Settings  F8 Complete  ^O Open  ^Q Quit"
+            hints = " ^B Build  ^R Run  ^S Save  F6 Settings  F8 Complete  ^O Open  ^C Copy  ^Q Quit"
         screen.addstr(height - 1, 0, fit(hints, 0, span))
         y, x = self.row - self.top + 1, gutter + cursor - self.left
         self.draw_matches(y, x, body, span)
@@ -226,6 +230,29 @@ class Editor:
         visible = fit(selected, self.left, room, column)
         if visible:
             self.screen.addstr(y, gutter + max(0, column - self.left), visible, curses.A_REVERSE)
+
+    def copy_selection(self):
+        selection = self.selection()
+        if not selection:
+            self.message = "Select text to copy"
+            return
+        (first, start), (last, end) = selection
+        rows = self.lines[first:last + 1]
+        rows[-1] = rows[-1][:end]
+        rows[0] = rows[0][start:]
+        value = "\n".join(rows)
+        try:
+            if sys.platform == "darwin":
+                subprocess.run(["/usr/bin/pbcopy"], input=value.encode("utf-8"), check=True, timeout=3)
+            elif os.name == "nt":
+                subprocess.run(["clip.exe"], input=value.encode("utf-16"), check=True, timeout=3)
+            else:
+                clipboard = base64.b64encode(value.encode("utf-8")).decode("ascii")
+                print(f"\x1b]52;c;{clipboard}\x07", end="", flush=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.message = f"Copy failed: {error}"
+        else:
+            self.message = "Copied" if sys.platform == "darwin" or os.name == "nt" else "Sent to terminal clipboard"
 
     def delete_selection(self):
         selection = self.selection()
@@ -381,11 +408,12 @@ class Editor:
         line = self.lines[self.row]
         self.prefix_length, self.matches = candidates(
             line[:self.col], line[self.col:], self.path, self.lines,
-            self.code_context(line, self.col),
+            self.code_context(line, self.col), self.row, self.completion_history,
         )
 
     def accept_completion(self):
         _, kind, text, closing = self.matches[self.selected]
+        self.completion_history[text] = self.completion_history.get(text, 0) + 1
         line = self.lines[self.row]
         start = self.col - self.prefix_length
         suffix = line[self.col:]
@@ -589,7 +617,10 @@ class Editor:
                     continue
                 self.matches = []
             if key == ("paste",):
-                self.insert_paste(self.read_paste())
+                pasted = self.read_paste()
+                self.insert_paste(pasted)
+                if self.path.suffix in CODE_FILES and "include" in pasted:
+                    header_symbols(self.path, self.lines)
             elif key == "\x11":
                 if self.confirm_leave():
                     return
@@ -603,6 +634,8 @@ class Editor:
                         self.message = f"Open failed: {error}"
             elif key == "\x13":
                 self.save()
+            elif key == "\x03":
+                self.copy_selection()
             elif key in (curses.KEY_F5, curses.KEY_F9, "\x02", "\x12"):
                 self.compile(execute=key in (curses.KEY_F5, "\x12"))
             elif key in ("\0", curses.KEY_F8):
@@ -627,7 +660,10 @@ class Editor:
                 self.anchor = None
             else:
                 self.edit(key)
-                if isinstance(key, str) and (key.isalnum() or key in "_#<\""):
+                if key in ('"', '>') and self.path.suffix in CODE_FILES:
+                    if IMPORT.match(self.lines[self.row]):
+                        header_symbols(self.path, self.lines)
+                if isinstance(key, str) and (key.isalnum() or key in "_#<\"/"):
                     self.complete_identifier()
 
 
