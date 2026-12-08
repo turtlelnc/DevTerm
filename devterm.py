@@ -19,6 +19,7 @@ from devterm_build import (
 )
 from completion import IMPORT, candidates, header_symbols, imported_symbols
 from highlight import lex
+from preferences import OPTIONS, load_preferences, save_preferences
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 CLOSERS = set(PAIRS.values())
@@ -36,7 +37,7 @@ CSI_KEYS = {
     "1;10D": curses.KEY_SHOME, "1;10C": curses.KEY_SEND,
 }
 COMMAND_KEYS = {
-    "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", ",": curses.KEY_F6,
+    "a": "\x01", "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", ",": curses.KEY_F6,
 }
 BUFFER_FIELDS = ("lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty")
 NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
@@ -88,6 +89,7 @@ def read_source(path):
 class Editor:
     def __init__(self, screen, path):
         self.screen = screen
+        self.preferences = load_preferences()
         self.buffers = {}
         self.search_text = ""
         self.completion_history = {}
@@ -273,6 +275,37 @@ class Editor:
             imported_symbols.cache_clear()
         return True
 
+    def gutter_width(self):
+        return max(4, len(str(len(self.lines))) + 2) if self.preferences["line_numbers"] else 0
+
+    def mouse_mode(self, enabled):
+        mask = curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED
+        curses.mousemask(mask if enabled and self.preferences["mouse"] else 0)
+        if enabled:
+            curses.mouseinterval(0)
+
+    def click(self):
+        try:
+            _, x, y, _, state = curses.getmouse()
+        except curses.error:
+            return
+        height, columns = self.screen.getmaxyx()
+        if (not state & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED)
+                or columns < 16 or not 1 <= y <= height - 3):
+            return
+        self.row = min(self.top + y - 1, len(self.lines) - 1)
+        target = max(0, x - self.gutter_width() + self.left)
+        self.col = 0
+        column = 0
+        for char in self.lines[self.row]:
+            next_column = column + width(cells(char, column))
+            if next_column > target:
+                break
+            self.col += 1
+            column = next_column
+        self.anchor = None
+        self.message = ""
+
     def draw(self):
         screen = self.screen
         screen.erase()
@@ -283,7 +316,7 @@ class Editor:
             screen.refresh()
             return
         body = height - 3
-        gutter = max(4, len(str(len(self.lines))) + 2)
+        gutter = self.gutter_width()
         room = span - gutter
         cursor = 0
         for char in self.lines[self.row][:self.col]:
@@ -297,7 +330,8 @@ class Editor:
         self.bar(0, "  ".join([current, *others]), span)
         selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
-            screen.addstr(y, 0, f"{self.top + y:>{gutter - 2}}  ", curses.A_DIM)
+            if gutter:
+                screen.addstr(y, 0, f"{self.top + y:>{gutter - 2}}  ", curses.A_DIM)
             index = self.top + y - 1
             self.paint_line(y, gutter, room, line, index)
             if selection:
@@ -337,7 +371,7 @@ class Editor:
             self.syntax.append(lex(self.lines[len(self.syntax)], state))
         start = column = 0
         for left, right, style in [*self.syntax[index][0], (len(line), len(line), None)]:
-            for segment, attr in ((line[start:left], 0), (line[left:right], self.styles.get(style, 0))):
+            for segment, attr in ((line[start:left], 0), (line[left:right], self.styles.get(style, 0) if self.preferences["highlight"] else 0)):
                 if column >= self.left + room:
                     return
                 rendered = fit(segment, self.left, room, column)
@@ -442,13 +476,16 @@ class Editor:
         return choice == "n" or (choice == "y" and self.save())
 
     def settings(self):
-        if self.path.suffix not in C_SOURCES | CPP_SOURCES:
-            self.message = "Open a C or C++ source file to configure its build"
-            return
         fields = {"1": ("compile_flags", "Extra compiler flags", "-O2 -Iinclude"),
                   "2": ("link_flags", "Extra linker flags", "-lm")}
-        choice = self.prompt("Build current file | 1 Compiler flags  2 Linker flags  Esc Close: ")
+        choice = self.prompt("Settings | 1 Compiler flags  2 Linker flags  3 Editor: ")
+        if choice == "3":
+            self.editor_settings()
+            return
         if choice not in fields:
+            return
+        if self.path.suffix not in C_SOURCES | CPP_SOURCES:
+            self.message = "Open a C or C++ source file to configure its build"
             return
         name, label, example = fields[choice]
         options = file_build_options(self.path)
@@ -459,6 +496,42 @@ class Editor:
             save_file_build_options(self.path, options)
             self.message = "Build settings saved for current file"
 
+    def editor_settings(self):
+        names = list(OPTIONS)
+        while True:
+            self.draw()
+            height, columns = self.screen.getmaxyx()
+            if height < len(names) + 3 or columns < 32:
+                self.message = "Resize terminal to open editor settings"
+                return
+            self.bar(0, " Editor settings  |  Number to change  Esc to close", columns - 1)
+            for index, name in enumerate(names, 1):
+                label, _ = OPTIONS[name]
+                value = self.preferences[name]
+                display = ("On" if value else "Off") if isinstance(value, bool) else str(value)
+                self.bar(index, f" {index}. {label} [{display}]", columns - 1)
+            self.screen.refresh()
+            key = self.read_key()
+            if key in ("\x1b", "\x03"):
+                return
+            if not isinstance(key, str) or len(key) != 1 or key not in "12345678":
+                continue
+            name = names[int(key) - 1]
+            value = self.preferences[name]
+            if isinstance(value, bool):
+                replacement = not value
+            else:
+                choice = self.prompt("Spaces per indentation level (1-8): ", initial=str(value))
+                if choice not in {str(n) for n in range(1, 9)}:
+                    continue
+                replacement = int(choice)
+            updated = {**self.preferences, name: replacement}
+            save_preferences(updated)
+            self.preferences = updated
+            if name == "mouse":
+                self.mouse_mode(True)
+            self.message = "Editor settings saved"
+
     def compile(self, execute):
         if self.path.suffix not in C_SOURCES | CPP_SOURCES:
             self.message = "Open a C or C++ source file to build"
@@ -468,6 +541,7 @@ class Editor:
                 return
 
         curses.def_prog_mode()
+        self.mouse_mode(False)
         self.keyboard_mode(False)
         self.paste_mode(False)
         curses.endwin()
@@ -491,6 +565,7 @@ class Editor:
             curses.reset_prog_mode()
             self.screen.clearok(True)
             self.draw()
+            self.mouse_mode(True)
             self.paste_mode(True)
             self.keyboard_mode(True)
 
@@ -565,11 +640,11 @@ class Editor:
         self.message = ""
 
     def new_line(self, before, after, smart):
-        indent = before[:len(before) - len(before.lstrip(" \t"))]
+        indent = before[:len(before) - len(before.lstrip(" \t"))] if self.preferences["indent"] else ""
         lines = [before, indent + after]
         cursor_indent = indent
-        if smart and before.rstrip().endswith("{"):
-            unit = "\t" if "\t" in indent else " " * 4
+        if self.preferences["indent"] and smart and before.rstrip().endswith("{"):
+            unit = "\t" if "\t" in indent and not self.preferences["soft_tabs"] else " " * self.preferences["indent_width"]
             cursor_indent += unit
             if after.lstrip().startswith("}"):
                 lines = [before.rstrip(), cursor_indent, indent + after.lstrip()]
@@ -674,7 +749,7 @@ class Editor:
             self.new_line(before, after, smart)
         elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
             if self.col:
-                if (is_code and PAIRS.get(before[-1]) == after[:1]
+                if (self.preferences["pairs"] and is_code and PAIRS.get(before[-1]) == after[:1]
                         and self.code_context(line, self.col - 1)):
                     after = after[1:]
                 self.lines[self.row] = before[:-1] + after
@@ -695,17 +770,22 @@ class Editor:
                 return
         elif isinstance(key, str) and (key.isprintable() or key == "\t"):
             escaped_quote = key in {"'", '"'} and (len(before) - len(before.rstrip("\\"))) % 2
-            if is_code and key in CLOSERS and after.startswith(key) and not escaped_quote:
+            if self.preferences["pairs"] and is_code and key in CLOSERS and after.startswith(key) and not escaped_quote:
                 self.col += 1
                 return
             closing = ""
-            if (is_code and key in PAIRS and not escaped_quote
+            if (self.preferences["pairs"] and is_code and key in PAIRS and not escaped_quote
                     and (not after or after[0].isspace() or after[0] in ")]};,")
                     and (key != "'" or not before or not before[-1].isalnum())
                     and self.code_context(line, self.col)):
                 closing = PAIRS[key]
-            self.lines[self.row] = before + key + closing + after
-            self.col += 1
+            insertion = key
+            if key == "\t" and self.preferences["soft_tabs"]:
+                visual = len(before.expandtabs(4))
+                stop = self.preferences["indent_width"]
+                insertion = " " * (stop - visual % stop)
+            self.lines[self.row] = before + insertion + closing + after
+            self.col += len(insertion)
         else:
             return
         del self.syntax[min(changed_row, self.row):]
@@ -742,6 +822,7 @@ class Editor:
 
     def loop(self):
         self.draw()
+        self.mouse_mode(True)
         self.paste_mode(True)
         if os.name != "nt":
             self.waiting_for_keys = True
@@ -749,6 +830,7 @@ class Editor:
         try:
             self.read_commands()
         finally:
+            self.mouse_mode(False)
             self.keyboard_mode(False)
             self.paste_mode(False)
 
@@ -772,6 +854,8 @@ class Editor:
                 self.insert_paste(pasted)
                 if self.path.suffix in CODE_FILES and "include" in pasted:
                     header_symbols(self.path, self.lines)
+            elif key == curses.KEY_MOUSE:
+                self.click()
             elif key == "\x11":
                 if self.quit_editor():
                     return
@@ -787,6 +871,10 @@ class Editor:
                 self.save()
             elif key == "\x03":
                 self.copy_text()
+            elif key == "\x01":
+                self.anchor = (0, 0)
+                self.row = len(self.lines) - 1
+                self.col = len(self.lines[self.row])
             elif key in (curses.KEY_F5, curses.KEY_F9, "\x02", "\x12"):
                 self.compile(execute=key in (curses.KEY_F5, "\x12"))
             elif key in ("\0", curses.KEY_F8):
@@ -814,7 +902,8 @@ class Editor:
                 if key in ('"', '>') and self.path.suffix in CODE_FILES:
                     if IMPORT.match(self.lines[self.row]):
                         header_symbols(self.path, self.lines)
-                if isinstance(key, str) and (key.isalnum() or key in "_#<\"/"):
+                if (self.preferences["completion"] and isinstance(key, str)
+                        and (key.isalnum() or key in "_#<\"/")):
                     self.complete_identifier()
 
 

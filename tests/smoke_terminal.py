@@ -212,6 +212,34 @@ def main():
             assert first.read_text() == "X\n"
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        source = root / "mouse.txt"
+        source.write_text("first\nsecond", encoding="utf-8")
+        prefs = root / "preferences"
+        with pexpect.spawn(command[0], [*command[1:], str(source)], env=dict(env, XDG_CONFIG_HOME=str(prefs)),
+                           encoding="utf-8", timeout=12) as app:
+            app.expect_exact("Opened")
+            app.send("\x1b[<0;8;3M")
+            app.send("X")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "first\nsecXond"
+            app.send("\x1b[97;9u")
+            app.sendcontrol("c")
+            app.expect_exact("\x1b]52;c;Zmlyc3QKc2VjWG9uZA==\x07")
+            app.send("\x1b,")
+            app.expect_exact("3 Editor")
+            app.sendline("3")
+            app.expect_exact("Line numbers [On]")
+            app.expect_exact("Mouse clicks move the cursor [On]")
+            app.send("1")
+            app.expect_exact("Off]")
+            assert '"line_numbers": false' in (prefs / "devterm" / "editor.json").read_text()
+            app.send("\x1b")
+            app.expect(pexpect.TIMEOUT, timeout=0.3)
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 
