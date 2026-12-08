@@ -81,6 +81,35 @@ def read_config(source):
     return root, settings, sources
 
 
+def file_options_path(source):
+    return source.parent / ".devterm" / f"{source.name}.json"
+
+
+def file_build_options(source):
+    path = file_options_path(source)
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise BuildError(f"{path}: {error}") from error
+    if not isinstance(settings, dict) or settings.keys() - {"compile_flags", "link_flags"}:
+        raise BuildError(f"Invalid build settings in {path}")
+    for flags in settings.values():
+        if not isinstance(flags, list) or not all(isinstance(arg, str) and arg and "\0" not in arg for arg in flags):
+            raise BuildError(f"Invalid compiler or linker flags in {path}")
+    return settings
+
+
+def save_file_build_options(source, settings):
+    path = file_options_path(source)
+    path.parent.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=path.parent) as staging:
+        temporary = Path(staging) / path.name
+        temporary.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(path)
+
+
 def bundled_compiler(*, quiet=False):
     bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
     archives = list(bundle.glob("zig-*" + VERSION + ".*")) if getattr(sys, "frozen", False) else []
@@ -144,8 +173,19 @@ def invoke(command, root):
         raise BuildError(f"Build failed (exit {result.returncode})")
 
 
-def build(source):
-    root, settings, sources = read_config(source.absolute())
+def build(source, *, single_file=False):
+    source = source.absolute()
+    if single_file:
+        if source.suffix not in C_SOURCES | CPP_SOURCES or not source.is_file():
+            raise BuildError(f"Expected an existing C or C++ source file: {source}")
+        root, sources = source.parent, [source]
+        settings = default_config(source)
+        options = file_build_options(source)
+        flag_key = "c_flags" if source.suffix in C_SOURCES else "cpp_flags"
+        settings[flag_key] += options.get("compile_flags", [])
+        settings["link_flags"] = options.get("link_flags", [])
+    else:
+        root, settings, sources = read_config(source)
     zig = bundled_compiler()
     output = root / ".devterm" / "build"
     output.mkdir(parents=True, exist_ok=True)
@@ -170,7 +210,7 @@ def build(source):
     return executable, root
 
 
-def run(source):
-    executable, root = build(source)
+def run(source, *, single_file=False):
+    executable, root = build(source, single_file=single_file)
     print("\nRunning…\n", flush=True)
     return subprocess.run([str(executable)], cwd=root).returncode

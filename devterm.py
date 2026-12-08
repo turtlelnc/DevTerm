@@ -3,9 +3,9 @@
 import argparse
 import base64
 import curses
-import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import stat
 import sys
@@ -14,7 +14,8 @@ import tempfile
 import unicodedata
 
 from devterm_build import (
-    BuildError, CONFIG, CPP_SOURCES, C_SOURCES, HEADERS, build, default_config, project_file, run,
+    BuildError, CPP_SOURCES, C_SOURCES, HEADERS, build, file_build_options, run,
+    save_file_build_options,
 )
 from completion import IMPORT, candidates, header_symbols, imported_symbols
 from highlight import lex
@@ -35,8 +36,10 @@ CSI_KEYS = {
     "1;10D": curses.KEY_SHOME, "1;10C": curses.KEY_SEND,
 }
 COMMAND_KEYS = {
-    "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", ",": curses.KEY_F6,
+    "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", ",": curses.KEY_F6,
 }
+BUFFER_FIELDS = ("lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty")
+NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
 PASTE_END = "\x1b[201~"
 
@@ -85,7 +88,8 @@ def read_source(path):
 class Editor:
     def __init__(self, screen, path):
         self.screen = screen
-        self.settings_source = None
+        self.buffers = {}
+        self.search_text = ""
         self.completion_history = {}
         self.extended_keys = False
         self.waiting_for_keys = False
@@ -106,8 +110,12 @@ class Editor:
         self.screen.keypad(True)
 
     def open(self, path):
-        path = path.expanduser().absolute()
+        path = path.expanduser().resolve()
+        if path in self.buffers:
+            self.activate(path)
+            return
         lines, newline, encoding = read_source(path)
+        self.remember_buffer()
         self.path, self.lines, self.newline, self.encoding = path, lines, newline, encoding
         self.row = self.col = self.top = self.left = 0
         self.syntax = []
@@ -117,6 +125,56 @@ class Editor:
         self.prefix_length = 0
         self.dirty = False
         self.message = "Opened" if path.exists() else "New file"
+
+    def remember_buffer(self):
+        if hasattr(self, "path"):
+            self.buffers[self.path] = {name: getattr(self, name) for name in BUFFER_FIELDS}
+
+    def activate(self, path):
+        self.remember_buffer()
+        for name, value in self.buffers[path].items():
+            setattr(self, name, value)
+        self.path = path
+        self.matches = []
+        self.message = "Opened"
+
+    def cycle_buffer(self, offset):
+        self.remember_buffer()
+        paths = list(self.buffers)
+        self.activate(paths[(paths.index(self.path) + offset) % len(paths)])
+
+    def quit_editor(self):
+        self.remember_buffer()
+        original = self.path
+        for path in list(self.buffers):
+            self.activate(path)
+            if not self.confirm_leave():
+                self.activate(original)
+                return False
+        return True
+
+    def find(self, *, again=False):
+        if not again:
+            query = self.prompt("Find in this file: ")
+            if not query:
+                return
+            self.search_text = query
+        query = self.search_text
+        if not query:
+            return
+        text = "\n".join(self.lines)
+        start = sum(len(line) + 1 for line in self.lines[:self.row]) + self.col
+        found = text.find(query, start)
+        if found < 0:
+            found = text.find(query)
+        if found < 0:
+            self.message = f"No matches for {query}"
+            return
+        self.row = text.count("\n", 0, found)
+        column = found - text.rfind("\n", 0, found) - 1
+        self.anchor = (self.row, column)
+        self.col = column + len(query)
+        self.message = "F3 next match"
 
     def save(self):
         target = self.path.resolve()
@@ -158,8 +216,11 @@ class Editor:
             cursor += width(cells(char, cursor))
         self.top = max(0, min(self.row, max(self.top, self.row - body + 1)))
         self.left = max(0, min(cursor, max(self.left, cursor - room + 1)))
-        badge = " *" if self.dirty else ""
-        self.bar(0, f" DevTerm  |  {self.path.name}{badge}", span)
+        self.remember_buffer()
+        current = f" [{self.path.name}{'*' if self.dirty else ''}]"
+        others = [f"{path.name}{'*' if state['dirty'] else ''}"
+                  for path, state in self.buffers.items() if path != self.path]
+        self.bar(0, "  ".join([current, *others]), span)
         selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
             screen.addstr(y, 0, f"{self.top + y:>{gutter - 2}}  ", curses.A_DIM)
@@ -169,9 +230,9 @@ class Editor:
                 self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
         if self.extended_keys and sys.platform == "darwin":
-            hints = " ⌘B Build  ⌘R Run  ⌘S Save  ⌘, Settings  F8 Complete  ⌘O Open  ⌘C Copy  ^Q Quit"
+            hints = " ⌘O Open  ⌘S Save  ⌘B Build  ⌘R Run  ⌘F Find  ^N/^P Tabs  ⌘, Settings"
         else:
-            hints = " ^B Build  ^R Run  ^S Save  F6 Settings  F8 Complete  ^O Open  ^C Copy  ^Q Quit"
+            hints = " ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  F6 Settings"
         screen.addstr(height - 1, 0, fit(hints, 0, span))
         y, x = self.row - self.top + 1, gutter + cursor - self.left
         self.draw_matches(y, x, body, span)
@@ -271,8 +332,8 @@ class Editor:
         visible = fit(text, 0, span)
         self.screen.addstr(row, 0, visible + " " * (span - width(visible)), curses.A_REVERSE)
 
-    def prompt(self, label):
-        value = ""
+    def prompt(self, label, *, initial=""):
+        value = initial
         while True:
             height, columns = self.screen.getmaxyx()
             span = columns - 1
@@ -282,21 +343,15 @@ class Editor:
             self.screen.move(height - 1, min(width(visible), span))
             self.screen.refresh()
             key = self.read_key()
-            if self.matches:
-                if key in (curses.KEY_UP, curses.KEY_DOWN):
-                    step = -1 if key == curses.KEY_UP else 1
-                    self.selected = (self.selected + step) % len(self.matches)
-                    continue
-                if key in ("\t", "\r", "\n", curses.KEY_ENTER):
-                    self.accept_completion()
-                    continue
-                self.matches = []
             if key == ("paste",):
                 value += "".join(char for char in self.read_paste() if char.isprintable())
             elif key in ("\n", "\r", curses.KEY_ENTER):
                 return value
             if key in ("\x1b", "\x03"):
-                return ""
+                return None
+            if key == "\x15":
+                value = ""
+                continue
             if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                 value = value[:-1]
             elif isinstance(key, str) and key.isprintable():
@@ -305,29 +360,34 @@ class Editor:
     def confirm_leave(self):
         if not self.dirty:
             return True
-        choice = self.prompt("Unsaved changes. Save? [y/n/Esc] ").lower()
+        choice = (self.prompt(f"Unsaved changes in {self.path.name}. Save? [y/n/Esc] ") or "").lower()
         return choice == "n" or (choice == "y" and self.save())
 
     def settings(self):
-        if self.path.name == CONFIG:
-            if self.settings_source is not None and self.confirm_leave():
-                self.open(self.settings_source)
-                self.settings_source = None
+        if self.path.suffix not in C_SOURCES | CPP_SOURCES:
+            self.message = "Open a C or C++ source file to configure its build"
             return
-        if self.dirty and not self.save():
+        fields = {"1": ("compile_flags", "Extra compiler flags", "-O2 -Iinclude"),
+                  "2": ("link_flags", "Extra linker flags", "-lm")}
+        choice = self.prompt("Build current file | 1 Compiler flags  2 Linker flags  Esc Close: ")
+        if choice not in fields:
             return
-        source = self.path
-        config = project_file(source)
-        self.open(config)
-        self.settings_source = source
-        if not config.exists():
-            self.lines = json.dumps(default_config(source), indent=2).split("\n") + [""]
-            self.dirty = True
-        self.message = "Project settings  |  F6 returns to source"
+        name, label, example = fields[choice]
+        options = file_build_options(self.path)
+        current = shlex.join(options.get(name, []))
+        value = self.prompt(f"{label} (e.g. {example}; Ctrl+U clears): ", initial=current)
+        if value is not None:
+            options[name] = shlex.split(value)
+            save_file_build_options(self.path, options)
+            self.message = "Build settings saved for current file"
 
     def compile(self, execute):
-        if self.dirty and not self.save():
+        if self.path.suffix not in C_SOURCES | CPP_SOURCES:
+            self.message = "Open a C or C++ source file to build"
             return
+        if not self.path.exists() or self.dirty:
+            if not self.save():
+                return
 
         curses.def_prog_mode()
         self.keyboard_mode(False)
@@ -335,9 +395,9 @@ class Editor:
         curses.endwin()
         try:
             if execute:
-                self.message = f"Program exited ({run(self.path)})"
+                self.message = f"Program exited ({run(self.path, single_file=True)})"
             else:
-                build(self.path)
+                build(self.path, single_file=True)
                 self.message = "Build succeeded"
             print(f"\n{self.message}")
         except KeyboardInterrupt:
@@ -448,6 +508,16 @@ class Editor:
     def decode_csi(self, sequence):
         if sequence == "200~":
             return ("paste",)
+        if ";" in sequence and sequence[-1:] in "CDHF":
+            base, modifier = sequence[:-1].split(";", 1)
+            bits = modifier.split(":", 1)[0]
+            if base == "1" and bits.isdigit():
+                flags = (int(bits) - 1) & 63
+                if flags & (8 | 32) and sequence[-1] in "CD":
+                    return (curses.KEY_SHOME if sequence[-1] == "D" else curses.KEY_SEND) if flags & 1 else (
+                        curses.KEY_HOME if sequence[-1] == "D" else curses.KEY_END
+                    )
+                sequence = f"1;{flags + 1}{sequence[-1]}"
         if sequence in CSI_KEYS:
             return CSI_KEYS[sequence]
         if not sequence.endswith("u"):
@@ -456,11 +526,14 @@ class Editor:
         if parameters.startswith("?") and parameters[1:].isdigit():
             return ("keyboard-supported",)
         code, _, modifier = parameters.partition(";")
+        modifier = modifier.split(":", 1)[0]
         if not code.isdigit() or (modifier and not modifier.isdigit()):
             return "\x1b"
         value = int(code)
-        flags = int(modifier or "1") - 1
-        if flags == 8 and value <= 0x10FFFF:
+        flags = (int(modifier or "1") - 1) & 63
+        if value in NAVIGATION_CODES:
+            return self.decode_csi(f"1;{flags + 1}{NAVIGATION_CODES[value]}") if flags else CSI_KEYS[NAVIGATION_CODES[value]]
+        if flags in (8, 32) and value <= 0x10FFFF:
             return COMMAND_KEYS.get(chr(value), ("ignored-key",))
         if flags == 4 and (value == 32 or ord("a") <= value <= ord("z")):
             return chr(value & 31)
@@ -622,14 +695,17 @@ class Editor:
                 if self.path.suffix in CODE_FILES and "include" in pasted:
                     header_symbols(self.path, self.lines)
             elif key == "\x11":
-                if self.confirm_leave():
+                if self.quit_editor():
                     return
+            elif key in ("\x0e", "\x10"):
+                self.cycle_buffer(1 if key == "\x0e" else -1)
+            elif key in ("\x06", curses.KEY_F3):
+                self.find(again=key == curses.KEY_F3)
             elif key == "\x0f":
                 name = self.prompt("Open file (Esc to cancel): ")
-                if name and self.confirm_leave():
+                if name:
                     try:
                         self.open(Path(name))
-                        self.settings_source = None
                     except (OSError, ValueError) as error:
                         self.message = f"Open failed: {error}"
             elif key == "\x13":
@@ -643,7 +719,7 @@ class Editor:
             elif key == curses.KEY_F6:
                 try:
                     self.settings()
-                except (OSError, ValueError) as error:
+                except (BuildError, OSError, ValueError) as error:
                     self.message = f"Settings: {error}"
             elif key in SELECT_MOTION:
                 if self.anchor is None:

@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from devterm_build import BuildError, C_SOURCES, bundled_compiler, driver, read_config
+from devterm_build import BuildError, C_SOURCES, bundled_compiler, driver, file_build_options
 
 from highlight import KEYWORDS, lex
 
@@ -74,10 +74,10 @@ def compiler_includes(root, flags, cpp):
 def include_roots(path):
     cpp = path.suffix not in C_SOURCES
     try:
-        root, settings, _ = read_config(path)
+        options = file_build_options(path)
     except (BuildError, OSError):
-        return compiler_includes(path.parent, (), cpp)
-    args = iter(settings["cpp_flags" if cpp else "c_flags"])
+        options = {}
+    args = iter(options.get("compile_flags", []))
     flags = []
     options = ("-I", "-isystem", "-iquote", "-idirafter", "--sysroot")
     for arg in args:
@@ -87,7 +87,7 @@ def include_roots(path):
                 flags.extend((arg, value))
         elif arg.startswith(options):
             flags.append(arg)
-    return compiler_includes(root, tuple(flags), cpp)
+    return compiler_includes(path.parent, tuple(flags), cpp)
 
 
 def imports(lines):
