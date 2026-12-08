@@ -93,6 +93,12 @@ def main():
         with pexpect.spawn(command[0], [*command[1:], str(source)],
                            env=env, encoding="utf-8", timeout=10) as app:
             app.expect_exact("Opened")
+            app.sendcontrol("c")
+            app.expect_exact("\x1b]52;c;YWxwaGEK\x07")
+            app.send("\x1bOB")
+            app.sendcontrol("c")
+            app.expect_exact("\x1b]52;c;YmV0YQ==\x07")
+            app.send("\x1bOA")
             app.send("\x1b[F\x1b[1;2D\x1b[1;2D")
             app.send("XX")
             app.send("\x1b[1;9D\x1b[1;2F\x7f")

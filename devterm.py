@@ -292,16 +292,18 @@ class Editor:
         if visible:
             self.screen.addstr(y, gutter + max(0, column - self.left), visible, curses.A_REVERSE)
 
-    def copy_selection(self):
+    def copy_text(self):
         selection = self.selection()
-        if not selection:
-            self.message = "Select text to copy"
-            return
-        (first, start), (last, end) = selection
-        rows = self.lines[first:last + 1]
-        rows[-1] = rows[-1][:end]
-        rows[0] = rows[0][start:]
-        value = "\n".join(rows)
+        if selection:
+            (first, start), (last, end) = selection
+            rows = self.lines[first:last + 1]
+            rows[-1] = rows[-1][:end]
+            rows[0] = rows[0][start:]
+            value = "\n".join(rows)
+        else:
+            value = self.lines[self.row]
+            if self.row + 1 < len(self.lines):
+                value += "\n"
         try:
             if sys.platform == "darwin":
                 subprocess.run(["/usr/bin/pbcopy"], input=value.encode("utf-8"), check=True, timeout=3)
@@ -313,7 +315,9 @@ class Editor:
         except (OSError, subprocess.SubprocessError) as error:
             self.message = f"Copy failed: {error}"
         else:
-            self.message = "Copied" if sys.platform == "darwin" or os.name == "nt" else "Sent to terminal clipboard"
+            label = "Selection" if selection else "Line"
+            destination = "copied" if sys.platform == "darwin" or os.name == "nt" else "sent to terminal clipboard"
+            self.message = f"{label} {destination}"
 
     def delete_selection(self):
         selection = self.selection()
@@ -711,7 +715,7 @@ class Editor:
             elif key == "\x13":
                 self.save()
             elif key == "\x03":
-                self.copy_selection()
+                self.copy_text()
             elif key in (curses.KEY_F5, curses.KEY_F9, "\x02", "\x12"):
                 self.compile(execute=key in (curses.KEY_F5, "\x12"))
             elif key in ("\0", curses.KEY_F8):
