@@ -6,6 +6,9 @@ import tempfile
 
 import pexpect
 
+# The packaged compiler can build its runtime libraries on the first invocation.
+BUILD_TIMEOUT = 180
+
 
 def main():
     command = sys.argv[1:] or [
@@ -29,7 +32,7 @@ def main():
             app.expect_exact("Build settings saved")
             assert "-O1" in (source.parent / ".devterm" / "hello.c.json").read_text()
             app.send("\x1bb")
-            app.expect_exact("Build succeeded")
+            app.expect_exact("Build succeeded", timeout=BUILD_TIMEOUT)
             app.expect_exact("Press Enter")
             app.sendline("")
             app.expect_exact("Build succeeded")
@@ -133,7 +136,7 @@ def main():
             assert source.read_text() == "int main(void) { return 0; }"
             app.send("\x1b[98;9u")
             app.expect_exact("\x1b[<1u")
-            app.expect_exact("Build succeeded")
+            app.expect_exact("Build succeeded", timeout=BUILD_TIMEOUT)
             app.expect_exact("Press Enter")
             app.sendline("")
             app.expect_exact("\x1b[>1u")
@@ -197,7 +200,7 @@ def main():
             app.sendline("ACTIVE-ONLY")
             app.expect_exact("F3 next match")
             app.sendcontrol("r")
-            app.expect_exact("Running")
+            app.expect_exact("Running", timeout=BUILD_TIMEOUT)
             app.expect_exact("ACTIVE-ONLY")
             app.expect_exact("Press Enter")
             app.sendline("")
