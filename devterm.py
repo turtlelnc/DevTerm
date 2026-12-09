@@ -2,6 +2,7 @@
 """A small full-screen terminal editor for single-file C and C++ programs."""
 import argparse
 import base64
+from collections import ChainMap
 import curses
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ from devterm_build import (
     BuildError, CPP_SOURCES, C_SOURCES, HEADERS, build, file_build_options, run,
     save_file_build_options,
 )
-from completion import IMPORT, candidates, header_symbols, imported_symbols
+from completion import IMPORT, candidates, header_symbols, imported_symbols, symbols
 from highlight import lex
 from preferences import OPTIONS, load_preferences, save_preferences
 
@@ -110,9 +111,12 @@ class Editor:
                 "keyword": curses.COLOR_CYAN, "string": curses.COLOR_GREEN,
                 "comment": curses.COLOR_MAGENTA, "number": curses.COLOR_YELLOW,
                 "directive": curses.COLOR_WHITE,
+                "type": curses.COLOR_CYAN, "function": curses.COLOR_GREEN,
+                "macro": curses.COLOR_YELLOW, "namespace": curses.COLOR_BLUE,
             }.items(), 1):
                 curses.init_pair(number, color, curses.COLOR_BLACK)
-                self.styles[style] = curses.color_pair(number)
+                weight = curses.A_BOLD if style in {"type", "function", "macro", "namespace"} else 0
+                self.styles[style] = curses.color_pair(number) | weight
         curses.raw()
         if hasattr(curses, "set_escdelay"):
             curses.set_escdelay(35)
@@ -426,12 +430,15 @@ class Editor:
         others = [f"{state['path'].name}{'*' if state['dirty'] else ''}"
                   for key, state in self.buffers.items() if key != self.buffer_key]
         self.bar(0, "  ".join([current, *others]), span)
+        names = None
+        if self.preferences["highlight"] and self.path.suffix in CODE_FILES:
+            names = ChainMap(symbols(tuple(self.lines)), header_symbols(self.path, self.lines))
         selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
             if gutter:
                 screen.addstr(y, 0, f"{self.top + y:>{gutter - 2}}  ", curses.A_DIM)
             index = self.top + y - 1
-            self.paint_line(y, gutter, room, line, index)
+            self.paint_line(y, gutter, room, line, index, names)
             if selection:
                 self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
@@ -463,13 +470,18 @@ class Editor:
             attr = curses.A_REVERSE if selected else curses.A_NORMAL
             self.screen.addstr(first + offset, left, line + " " * (size - width(line)), attr)
 
-    def paint_line(self, y, gutter, room, line, index):
+    def paint_line(self, y, gutter, room, line, index, names):
         while len(self.syntax) <= index:
             state = self.syntax[-1][1] if self.syntax else None
             self.syntax.append(lex(self.lines[len(self.syntax)], state))
+        spans = self.syntax[index][0]
+        if names is not None:
+            state = self.syntax[index - 1][1] if index else None
+            spans, _ = lex(line, state, names)
         start = column = 0
-        for left, right, style in [*self.syntax[index][0], (len(line), len(line), None)]:
-            for segment, attr in ((line[start:left], 0), (line[left:right], self.styles.get(style, 0) if self.preferences["highlight"] else 0)):
+        for left, right, style in [*spans, (len(line), len(line), None)]:
+            attr = self.styles.get(style, 0) if self.preferences["highlight"] else 0
+            for segment, attr in ((line[start:left], 0), (line[left:right], attr)):
                 if column >= self.left + room:
                     return
                 rendered = fit(segment, self.left, room, column)

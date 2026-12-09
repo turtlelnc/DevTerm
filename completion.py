@@ -18,7 +18,13 @@ DECLARATION = re.compile(
 )
 NON_TYPES = {"return", "throw", "else", "case", "goto", "new", "delete"}
 IMPORT = re.compile(r'^\s*#\s*include\s*(?:<([^>]+)>|"([^"]+)")')
-TYPE = re.compile(r"\b(?:class|struct|enum(?:\s+class)?|union)\s+([A-Za-z_]\w*)")
+TYPE = re.compile(
+    r"\b(?:class|struct|enum(?:\s+class)?|union)\s+(?:_+[A-Z][A-Z0-9_]*\s+)*([A-Za-z_]\w*)"
+)
+ALIAS = re.compile(r"\busing\s+([A-Za-z_]\w*)\s*=")
+TYPEDEF = re.compile(r"\btypedef\s+[^;{}]+?\b([A-Za-z_]\w*)\s*;")
+NAMESPACE = re.compile(r"\bnamespace\s+([A-Za-z_]\w*)\s*(?=[{=])")
+MACRO = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)")
 DIRECTIVES = {
     "include": (('include <header>', 'include <', '>'),
                 ('include "header"', 'include "', '"')),
@@ -30,27 +36,34 @@ DIRECTIVES = {
 }
 
 
+@lru_cache(maxsize=16)
 def symbols(lines):
     return {name: kind for name, (kind, _) in declarations(lines).items()}
 
 
+@lru_cache(maxsize=16)
 def declarations(lines):
     state = None
     result = {}
     for row, line in enumerate(lines):
+        if state is None and (macro := MACRO.match(line)):
+            result[macro[1]] = ("macro", row)
         spans, state = lex(line, state)
         code = list(line)
         for start, end, kind in spans:
             if kind in {"comment", "string", "directive"}:
                 code[start:end] = " " * (end - start)
         code = "".join(code)
-        for match in TYPE.finditer(code):
-            result[match[1]] = ("type", row)
         for match in DECLARATION.finditer(code):
             name = match[1]
             declaration = code[match.start():match.start(1)]
             if name not in KEYWORDS and not NON_TYPES.intersection(declaration.split()):
-                result[name] = ("fn" if code[match.end():].startswith("(") else "var", row)
+                kind = "fn" if code[match.end():].startswith("(") else "var"
+                if result.get(name, ("", 0))[0] not in {"type", "namespace", "macro"}:
+                    result[name] = (kind, row)
+        for pattern, kind in ((TYPE, "type"), (ALIAS, "type"), (TYPEDEF, "type"), (NAMESPACE, "namespace")):
+            for match in pattern.finditer(code):
+                result[match[1]] = (kind, row)
     return result
 
 
@@ -104,7 +117,7 @@ def scan_header(path, modified, size):
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return {}, ()
-    return symbols(lines), tuple(imports(lines))
+    return symbols(tuple(lines)), tuple(imports(lines))
 
 
 @lru_cache(maxsize=32)
@@ -128,14 +141,21 @@ def imported_symbols(references, folder, roots):
             visited.add(path)
             if info.st_size <= 1_000_000:
                 names, nested = scan_header(path, info.st_mtime_ns, info.st_size)
-                result.update(names)
+                for symbol, kind in names.items():
+                    if result.get(symbol) != "type" or kind == "type":
+                        result[symbol] = kind
                 pending.extend((child, is_quoted, path.parent) for child, is_quoted in reversed(nested))
             break
     return result
 
 
+@lru_cache(maxsize=16)
+def header_references(lines):
+    return tuple(imports(lines)) if any("include" in line for line in lines) else ()
+
+
 def header_symbols(path, lines):
-    references = tuple(imports(lines)) if any("include" in line for line in lines) else ()
+    references = header_references(tuple(lines))
     return imported_symbols(references, path.parent, include_roots(path)) if references else {}
 
 
@@ -169,7 +189,7 @@ def candidates(before, after, path, lines, in_code, row, recent):
     if not in_code or not prefix or (after and (after[0].isalnum() or after[0] == "_")):
         return 0, []
     word = prefix[0]
-    local = declarations(lines)
+    local = declarations(tuple(lines))
     imported = header_symbols(path, lines)
     names = dict.fromkeys(KEYWORDS, "kw")
     names.update(imported)
