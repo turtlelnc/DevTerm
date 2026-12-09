@@ -1,2 +1,5 @@
 pyinstaller==6.22.3
 windows-curses==2.4.2; sys_platform == "win32"
+tree-sitter==0.25.2
+tree-sitter-c==0.24.2
+tree-sitter-cpp==0.23.4

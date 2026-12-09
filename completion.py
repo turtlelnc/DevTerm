@@ -7,6 +7,7 @@ import subprocess
 from devterm_build import BuildError, C_SOURCES, bundled_compiler, driver, file_build_options
 
 from highlight import KEYWORDS, lex
+from syntax_tree import tree_declarations
 
 PREFIX = re.compile(r"\b[A-Za-z_]\w*$")
 DIRECTIVE = re.compile(r"^\s*#\s*([a-z_]*)$")
@@ -14,8 +15,12 @@ INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"]*)$')
 DECLARATION = re.compile(
     r'(?:^|[;{(,])\s*(?:(?:\b(?:const|volatile|static|extern|inline|constexpr)\b)\s+)*'
     r'(?:[A-Za-z_]\w*(?:::\w+)*(?:<[^;{}()]*>)?[ \t*&]+)+?'
-    r'([A-Za-z_]\w*)\s*(?=[(=;,)[{}])'
+    r'([A-Za-z_]\w*)\s*(?=[(=;,)\[{}])'
 )
+NEXT_DECLARATOR = re.compile(
+    r"[ \t*&]*([A-Za-z_]\w*)[ \t]*(?=$|[=;,()\[{}])"
+)
+DECLARATOR_DELIMITERS = re.compile(r"[(){}\[\],;]")
 NON_TYPES = {"return", "throw", "else", "case", "goto", "new", "delete"}
 IMPORT = re.compile(r'^\s*#\s*include\s*(?:<([^>]+)>|"([^"]+)")')
 TYPE = re.compile(
@@ -37,12 +42,43 @@ DIRECTIVES = {
 
 
 @lru_cache(maxsize=16)
-def symbols(lines):
-    return {name: kind for name, (kind, _) in declarations(lines).items()}
+def symbols(lines, cpp=True):
+    return {name: kind for name, (kind, _) in declarations(lines, cpp).items()}
+
+
+def next_declarators(code, offset):
+    """Find comma-separated names outside initializer parentheses, brackets and braces."""
+    depth = 0
+    for token in DECLARATOR_DELIMITERS.finditer(code, offset):
+        delimiter = token[0]
+        if delimiter in "([{":
+            depth += 1
+        elif delimiter in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0:
+            if delimiter == ";":
+                break
+            match = NEXT_DECLARATOR.match(code, token.end())
+            if not match or match[1] in KEYWORDS:
+                break
+            yield match[1]
 
 
 @lru_cache(maxsize=16)
-def declarations(lines):
+def declarations(lines, cpp=True):
+    structural, recover = tree_declarations(lines, cpp)
+    if not recover:
+        return structural
+    result = lexical_declarations(lines)
+    for name, item in structural.items():
+        if result.get(name, ("", 0))[0] != "type" or item[0] == "type":
+            result[name] = item
+    return result
+
+
+def lexical_declarations(lines):
     state = None
     result = {}
     for row, line in enumerate(lines):
@@ -61,6 +97,10 @@ def declarations(lines):
                 kind = "fn" if code[match.end():].startswith("(") else "var"
                 if result.get(name, ("", 0))[0] not in {"type", "namespace", "macro"}:
                     result[name] = (kind, row)
+                if kind == "var":
+                    for extra in next_declarators(code, match.end()):
+                        if result.get(extra, ("", 0))[0] not in {"type", "namespace", "macro"}:
+                            result[extra] = ("var", row)
         for pattern, kind in ((TYPE, "type"), (ALIAS, "type"), (TYPEDEF, "type"), (NAMESPACE, "namespace")):
             for match in pattern.finditer(code):
                 result[match[1]] = (kind, row)
@@ -112,16 +152,16 @@ def imports(lines):
 
 
 @lru_cache(maxsize=2048)
-def scan_header(path, modified, size):
+def scan_header(path, modified, size, cpp):
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return {}, ()
-    return symbols(tuple(lines)), tuple(imports(lines))
+    return symbols(tuple(lines), cpp), tuple(imports(lines))
 
 
 @lru_cache(maxsize=32)
-def imported_symbols(references, folder, roots):
+def imported_symbols(references, folder, roots, cpp=True):
     pending = [(name, quoted, folder) for name, quoted in reversed(references)]
     visited = set()
     result = {}
@@ -140,7 +180,7 @@ def imported_symbols(references, folder, roots):
                 break
             visited.add(path)
             if info.st_size <= 1_000_000:
-                names, nested = scan_header(path, info.st_mtime_ns, info.st_size)
+                names, nested = scan_header(path, info.st_mtime_ns, info.st_size, cpp)
                 for symbol, kind in names.items():
                     if result.get(symbol) != "type" or kind == "type":
                         result[symbol] = kind
@@ -156,7 +196,7 @@ def header_references(lines):
 
 def header_symbols(path, lines):
     references = header_references(tuple(lines))
-    return imported_symbols(references, path.parent, include_roots(path)) if references else {}
+    return imported_symbols(references, path.parent, include_roots(path), path.suffix not in C_SOURCES) if references else {}
 
 
 def candidates(before, after, path, lines, in_code, row, recent):
@@ -189,7 +229,7 @@ def candidates(before, after, path, lines, in_code, row, recent):
     if not in_code or not prefix or (after and (after[0].isalnum() or after[0] == "_")):
         return 0, []
     word = prefix[0]
-    local = declarations(tuple(lines))
+    local = declarations(tuple(lines), path.suffix not in C_SOURCES)
     imported = header_symbols(path, lines)
     names = dict.fromkeys(KEYWORDS, "kw")
     names.update(imported)

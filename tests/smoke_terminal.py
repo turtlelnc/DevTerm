@@ -300,6 +300,23 @@ def main():
                               "void check() {}\ntypedef struct Legacy {} Legacy;"), actual
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "declarators.cpp"
+        # The packaged build includes the AST parser and must handle declarations across lines.
+        declaration = "int inta,\n    intb;" if sys.argv[1:] else "int inta, intb;"
+        source.write_text(declaration + "\nint value = pick(1, 2), *pointer = &value;\n", encoding="utf-8")
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=12) as app:
+            app.expect_exact("Opened")
+            app.send("\x1bOB" * (declaration.count("\n") + 2) + "if(int")
+            app.expect_exact("var  intb" if sys.argv[1:] else "var  inta")
+            app.expect_exact("var  inta" if sys.argv[1:] else "var  intb")
+            app.send("\t" if sys.argv[1:] else "\x1bOB\t")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text().endswith("if(intb)")
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 

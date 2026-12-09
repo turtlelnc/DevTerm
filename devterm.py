@@ -437,7 +437,7 @@ class Editor:
         self.bar(0, "  ".join([current, *others]), span)
         names = None
         if self.preferences["highlight"] and self.path.suffix in CODE_FILES:
-            names = ChainMap(symbols(tuple(self.lines)), header_symbols(self.path, self.lines))
+            names = ChainMap(symbols(tuple(self.lines), self.path.suffix not in C_SOURCES), header_symbols(self.path, self.lines))
         selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
             if gutter:

@@ -15,7 +15,7 @@ chmod +x devterm-x86_64-linux
 
 在 macOS 上，把文件名替换为 `devterm-aarch64-macos` 或 `devterm-x86_64-macos`。当前 CI 使用 PyInstaller 提供的临时签名，没有 Apple Developer ID 公证。macOS 可能要求在「系统设置 → 隐私与安全性」中确认打开。Windows 使用 Windows Terminal 或 PowerShell 运行 `.\devterm-x86_64-windows.exe main.cpp`。
 
-从源码运行需要 Python 3.12 和 PATH 中的 GCC/G++。Windows 还需要 `windows-curses`。
+从源码运行需要 Python 3.12 和 PATH 中的 GCC/G++。安装 requirements-release.txt 中的依赖可启用 Tree-sitter 语法树分析，发布包已内置这些依赖。Windows 还需要 `windows-curses`。
 
 ```sh
 python3 devterm.py main.cpp
@@ -71,7 +71,7 @@ DevTerm 启动时会检测终端的扩展键盘协议，在支持的终端中自
 
 ## 语法高亮
 
-DevTerm 会扫描当前文件所导入的头文件及其依赖，为识别到的类型、函数和宏着色。内置类型、命名空间、字面量和头文件路径也有独立的样式。添加或移除 #include 后会更新高亮。声明识别采用轻量扫描，因此复杂模板和同名符号的颜色可能有偏差。
+DevTerm 会扫描当前文件所导入的头文件及其依赖，为识别到的类型、函数和宏着色。内置类型、命名空间、字面量和头文件路径也有独立的样式。添加或移除 #include 后会更新高亮。声明优先通过 Tree-sitter 语法树识别，语法树恢复失败的区域由轻量扫描补充。复杂模板和同名符号的颜色仍可能有偏差。
 
 ## 编辑器设置
 

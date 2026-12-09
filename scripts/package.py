@@ -60,6 +60,8 @@ def main():
     subprocess.run(
         [sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--console",
          "--name", f"devterm-{target}", "--add-data", f"{archive}:.",
+         "--copy-metadata", "tree-sitter", "--copy-metadata", "tree-sitter-c",
+         "--copy-metadata", "tree-sitter-cpp",
          "--distpath", str(ROOT / "dist"), "--specpath", str(cache),
          "--workpath", str(cache / "build"), str(ROOT / "devterm.py")],
         check=True,
