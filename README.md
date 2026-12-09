@@ -23,6 +23,16 @@ python3 devterm.py --build devterm.json
 python3 devterm.py --run devterm.json
 ```
 
+## GNU GCC/G++ 版
+
+在 Release 中选择带 devterm-gcc- 前缀的文件。这个预编译版使用系统安装的 GNU GCC/G++，包括 GNU 的 C++ 标准库和运行时。它适合需要复现 GCC 行为、匹配评测机或使用 GCC 专有选项的场景。默认发行包仍提供内置 Zig。
+
+- macOS 可以用 Homebrew 安装 GCC（brew install gcc）。DevTerm 会识别带版本号的 GNU gcc 和 g++，并跳过 Apple Clang。
+- Windows 可以使用 MSYS2 UCRT64 的 mingw-w64-ucrt-x86_64-gcc，在 UCRT64 环境启动或将 ucrt64/bin 加入 PATH。
+- Linux 安装发行版提供的 gcc 和 g++。
+
+可以分别用 DEVTERM_GCC 和 DEVTERM_GXX 指定 GNU 编译器路径。构建日志会显示实际使用的编译器。打包脚本使用 --toolchain gcc 构建这一版。
+
 ## 快捷键
 
 | 操作 | macOS（配置终端映射后） | 通用键位 |

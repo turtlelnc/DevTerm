@@ -1,4 +1,4 @@
-"""Download the verified Zig distribution and bundle a native DevTerm executable."""
+"""Build a native DevTerm executable with bundled Zig or system GNU GCC."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -10,7 +10,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from devterm_build import VERSION
+from devterm_build import GNU_MARKER, VERSION
 
 CHECKSUMS = {
     "x86_64-linux": "02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239",
@@ -33,15 +33,7 @@ def checksum(path):
         return hashlib.file_digest(archive, "sha256").hexdigest()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cache", type=Path, default=ROOT / ".release")
-    args = parser.parse_args()
-    target = native_target()
-    if target not in CHECKSUMS:
-        parser.error(f"unsupported build host: {target}")
-    cache = args.cache.resolve()
-    cache.mkdir(parents=True, exist_ok=True)
+def zig_archive(cache, target, parser):
     suffix = "zip" if sys.platform == "win32" else "tar.xz"
     archive = cache / f"zig-{target}-{VERSION}.{suffix}"
     expected = CHECKSUMS[target]
@@ -57,9 +49,29 @@ def main():
             incomplete.replace(archive)
         finally:
             incomplete.unlink(missing_ok=True)
+    return archive
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cache", type=Path, default=ROOT / ".release")
+    parser.add_argument("--toolchain", choices=("zig", "gcc"), default="zig")
+    args = parser.parse_args()
+    target = native_target()
+    if target not in CHECKSUMS:
+        parser.error(f"unsupported build host: {target}")
+    cache = args.cache.resolve()
+    cache.mkdir(parents=True, exist_ok=True)
+    if args.toolchain == "gcc":
+        payload = cache / GNU_MARKER
+        payload.write_text("Use system GNU GCC/G++\n", encoding="utf-8")
+        name = f"devterm-gcc-{target}"
+    else:
+        payload = zig_archive(cache, target, parser)
+        name = f"devterm-{target}"
     subprocess.run(
         [sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--console",
-         "--name", f"devterm-{target}", "--add-data", f"{archive}:.",
+         "--name", name, "--add-data", f"{payload}:.",
          "--copy-metadata", "tree-sitter", "--copy-metadata", "tree-sitter-c",
          "--copy-metadata", "tree-sitter-cpp",
          "--distpath", str(ROOT / "dist"), "--specpath", str(cache),

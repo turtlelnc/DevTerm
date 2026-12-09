@@ -1,4 +1,5 @@
 """Project configuration, bundled toolchain, and shared build command."""
+from functools import lru_cache
 import json
 import os
 import platform
@@ -13,6 +14,7 @@ import zipfile
 
 CONFIG = "devterm.json"
 VERSION = "0.15.2"
+GNU_MARKER = "devterm-gnu-toolchain"
 C_SOURCES = {".c"}
 CPP_SOURCES = {".C", ".cpp", ".cc", ".cxx"}
 HEADERS = {".h", ".hh", ".hpp", ".hxx"}
@@ -112,6 +114,8 @@ def save_file_build_options(source, settings):
 
 def bundled_compiler(*, quiet=False):
     bundle = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
+    if getattr(sys, "frozen", False) and (bundle / GNU_MARKER).is_file():
+        return None
     archives = list(bundle.glob("zig-*" + VERSION + ".*")) if getattr(sys, "frozen", False) else []
     if not archives:
         if getattr(sys, "frozen", False):
@@ -150,6 +154,46 @@ def bundled_compiler(*, quiet=False):
     return str(destination / executable)
 
 
+def is_gnu_compiler(executable, cpp):
+    try:
+        result = subprocess.run(
+            [executable, "-dM", "-E", "-x", "c++" if cpp else "c", "-"], input="",
+            capture_output=True, text=True, errors="replace", timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    macros = result.stdout
+    return result.returncode == 0 and "#define __GNUC__ " in macros and "#define __clang__ " not in macros
+
+
+@lru_cache(maxsize=2)
+def gnu_compiler(cpp):
+    name, variable = ("g++", "DEVTERM_GXX") if cpp else ("gcc", "DEVTERM_GCC")
+    override = os.environ.get(variable)
+    if override:
+        candidate = shutil.which(override)
+        if candidate and is_gnu_compiler(candidate, cpp):
+            return candidate
+        raise BuildError(f"{variable} must point to a working GNU {name} executable")
+
+    candidate = shutil.which(name)
+    if candidate and is_gnu_compiler(candidate, cpp):
+        return candidate
+    folders = [Path(folder) for folder in os.get_exec_path()]
+    if sys.platform == "darwin":
+        folders.extend((Path("/opt/homebrew/bin"), Path("/usr/local/bin")))
+    for folder in dict.fromkeys(folders):
+        versioned = []
+        for entry in folder.glob(f"{name}-*"):
+            version = re.fullmatch(rf"{re.escape(name)}-(\d+)(?:\.exe)?", entry.name)
+            if version:
+                versioned.append((int(version[1]), entry))
+        for _, entry in sorted(versioned, reverse=True):
+            if is_gnu_compiler(str(entry), cpp):
+                return str(entry)
+    raise BuildError(f"GNU {name} was not found. Install GCC or set {variable} to the GNU executable.")
+
+
 def driver(zig, cpp):
     if zig:
         target = []
@@ -160,11 +204,7 @@ def driver(zig, cpp):
         elif os.name == "nt":
             target = ["-target", "x86_64-windows-gnu"]
         return [zig, "c++" if cpp else "cc", *target]
-    name = "g++" if cpp else "gcc"
-    compiler = shutil.which(name)
-    if not compiler:
-        raise BuildError(f"{name} is required when running from source")
-    return [compiler]
+    return [gnu_compiler(cpp)]
 
 
 def invoke(command, root):
@@ -201,7 +241,9 @@ def build(source, *, single_file=False):
             uses_cpp |= cpp
             obj = Path(work) / f"{index}.o"
             flags = settings["cpp_flags" if cpp else "c_flags"]
-            invoke([*driver(zig, cpp), *flags, "-c", str(entry), "-o", str(obj)], root)
+            compiler = driver(zig, cpp)
+            print(f"Compiler: {' '.join(compiler)}", flush=True)
+            invoke([*compiler, *flags, "-c", str(entry), "-o", str(obj)], root)
             objects.append(str(obj))
         staged = Path(work) / filename
         invoke([*driver(zig, uses_cpp), *objects, *settings["link_flags"], "-o", str(staged)], root)

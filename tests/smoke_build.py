@@ -11,11 +11,14 @@ def main():
     command = sys.argv[1:]
     if not command:
         command = [sys.executable, str(Path(__file__).resolve().parents[1] / "devterm.py")]
+    check_gnu = ""
+    if os.environ.get("DEVTERM_EXPECT_GNU") == "1":
+        check_gnu = '#if !defined(__GNUC__) || defined(__clang__)\n#error Expected GNU GCC\n#endif\n'
     with tempfile.TemporaryDirectory(prefix="devterm smoke ") as folder:
         folder = Path(folder)
         env = dict(os.environ, XDG_CACHE_HOME=str(folder / "cache"), LOCALAPPDATA=str(folder / "cache"))
         c = folder / "main.c"
-        c.write_text('#include <stdio.h>\nint main(void) { puts("DEVTERM-C-OK"); }\n', encoding="utf-8")
+        c.write_text(check_gnu + '#include <stdio.h>\nint main(void) { puts("DEVTERM-C-OK"); }\n', encoding="utf-8")
         result = subprocess.run([*command, "--run", str(c)], cwd=folder, env=env,
                                 capture_output=True, text=True, timeout=600)
         assert result.returncode == 0 and "DEVTERM-C-OK" in result.stdout, result
@@ -26,7 +29,7 @@ def main():
             "int helper(void) { return 42; }\n", encoding="utf-8")
         cpp = source / "main.cpp"
         cpp.write_text(
-            '#include <iostream>\nextern "C" int helper(void);\n'
+            check_gnu + '#include <iostream>\nextern "C" int helper(void);\n'
             'int main() { int n; std::cin >> n; std::cout << "DEVTERM-MIXED-" << (helper()+n); }\n',
             encoding="utf-8")
         config = folder / "devterm.json"

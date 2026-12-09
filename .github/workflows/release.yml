@@ -50,6 +50,39 @@ jobs:
           name: devterm-${{ matrix.target }}
           path: ${{ env.BINARY }}
           if-no-files-found: error
+      - name: Install GNU GCC on macOS if needed
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python -c 'from devterm_build import gnu_compiler; gnu_compiler(False); gnu_compiler(True)' ||
+            brew install gcc
+      - name: Install GNU GCC on Windows
+        if: runner.os == 'Windows'
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          install: mingw-w64-ucrt-x86_64-gcc
+      - name: Add UCRT64 compiler to Windows PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          MSYS2_ROOT: ${{ steps.msys2.outputs.msys2-location }}
+        run: Join-Path $env:MSYS2_ROOT 'ucrt64/bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Build and test the GNU variant
+        shell: bash
+        env:
+          GCC_BINARY: dist/devterm-gcc-${{ matrix.target }}${{ matrix.extension }}
+          DEVTERM_EXPECT_GNU: "1"
+        run: |
+          python scripts/package.py --toolchain gcc
+          python tests/smoke_build.py "$PWD/$GCC_BINARY"
+      - name: Save GNU package
+        uses: actions/upload-artifact@v4
+        with:
+          name: devterm-gcc-${{ matrix.target }}
+          path: dist/devterm-gcc-${{ matrix.target }}${{ matrix.extension }}
+          if-no-files-found: error
 
   macos-26:
     name: Test Apple Silicon package on macOS 26
