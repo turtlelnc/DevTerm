@@ -37,9 +37,9 @@ CSI_KEYS = {
     "1;10D": curses.KEY_SHOME, "1;10C": curses.KEY_SEND,
 }
 COMMAND_KEYS = {
-    "a": "\x01", "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", ",": curses.KEY_F6,
+    "a": "\x01", "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", "n": curses.KEY_F4, ",": curses.KEY_F6,
 }
-BUFFER_FIELDS = ("lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty")
+BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty")
 NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
 PASTE_END = "\x1b[201~"
@@ -91,11 +91,15 @@ class Editor:
         self.screen = screen
         self.preferences = load_preferences()
         self.buffers = {}
+        self.untitled_count = 0
         self.search_text = ""
         self.completion_history = {}
         self.extended_keys = False
         self.waiting_for_keys = False
-        self.open(path)
+        if path is None:
+            self.new_file()
+        else:
+            self.open(path)
         self.styles = {}
         if curses.has_colors():
             curses.start_color()
@@ -117,7 +121,19 @@ class Editor:
             self.activate(path)
             return
         lines, newline, encoding = read_source(path)
+        self.load_buffer(path, path, lines, newline, encoding)
+        if path.exists():
+            self.message = "Opened empty file" if lines == [""] else "Opened"
+
+    def new_file(self):
+        self.untitled_count += 1
+        folder = self.path.parent if hasattr(self, "path") else Path.cwd()
+        path = folder / f"Untitled-{self.untitled_count}.cpp"
+        self.load_buffer(self.untitled_count, path, [""], "\n", "utf-8")
+
+    def load_buffer(self, key, path, lines, newline, encoding):
         self.remember_buffer()
+        self.buffer_key = key
         self.path, self.lines, self.newline, self.encoding = path, lines, newline, encoding
         self.row = self.col = self.top = self.left = 0
         self.syntax = []
@@ -126,46 +142,62 @@ class Editor:
         self.selected = 0
         self.prefix_length = 0
         self.dirty = False
-        if path.exists():
-            self.message = "Opened empty file" if lines == [""] else "Opened"
+        self.message = "New file"
+
+    def native_file_dialog(self, *, save=False):
+        if save:
+            action = 'choose file name with prompt "Save in DevTerm" default name (item 2 of argv)'
         else:
-            self.message = "New file"
-
-    def choose_file(self):
-        if sys.platform != "darwin":
-            self.open_prompt()
-            return
-
+            action = 'choose file with prompt "Open in DevTerm"'
         script = (
             'on run argv\n'
             'try\n'
-            'if (count of argv) > 0 then\n'
             'set startFolder to (POSIX file (item 1 of argv)) as alias\n'
-            'set selectedFile to choose file with prompt "Open in DevTerm" default location startFolder\n'
-            'else\n'
-            'set selectedFile to choose file with prompt "Open in DevTerm"\n'
-            'end if\n'
+            f'set selectedFile to {action} default location startFolder\n'
             'return POSIX path of selectedFile\n'
             'on error number -128\n'
             'return ""\n'
             'end try\n'
             'end run'
         )
-        command = ["/usr/bin/osascript", "-e", script]
-        if self.path.parent.is_dir():
-            command.extend(("--", str(self.path.parent)))
+        folder = self.path.parent if self.path.parent.is_dir() else Path.cwd()
+        result = subprocess.run(
+            ["/usr/bin/osascript", "-e", script, "--", str(folder), self.path.name],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", check=True,
+        )
+        name = result.stdout.removesuffix("\n")
+        return Path(name) if name else None
+
+    def choose_file(self):
+        if sys.platform != "darwin":
+            self.open_prompt()
+            return
         try:
-            result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True,
-                                    text=True, encoding="utf-8", check=True)
+            target = self.native_file_dialog()
         except (OSError, subprocess.CalledProcessError):
             self.open_prompt()
             return
-        name = result.stdout.removesuffix("\n")
-        if name:
+        if target is not None:
             try:
-                self.open(Path(name))
+                self.open(target)
             except (OSError, RuntimeError, ValueError) as error:
                 self.message = f"Open failed: {error}"
+
+    def choose_save_path(self):
+        if sys.platform == "darwin":
+            try:
+                return self.native_file_dialog(save=True)
+            except (OSError, subprocess.CalledProcessError):
+                pass
+        name = self.prompt("Save as: ", initial=str(self.path))
+        if not name:
+            return None
+        target = Path(name).expanduser()
+        if target.exists():
+            confirm = self.prompt(f"Replace {target.name}? [y/N] ")
+            if (confirm or "").casefold() != "y":
+                return None
+        return target
 
     def open_prompt(self):
         name = self.prompt("Open file (Esc to cancel): ")
@@ -204,29 +236,31 @@ class Editor:
 
     def remember_buffer(self):
         if hasattr(self, "path"):
-            self.buffers[self.path] = {name: getattr(self, name) for name in BUFFER_FIELDS}
+            self.buffers[self.buffer_key] = {name: getattr(self, name) for name in BUFFER_FIELDS}
 
-    def activate(self, path):
+    def activate(self, key):
         self.remember_buffer()
-        for name, value in self.buffers[path].items():
+        for name, value in self.buffers[key].items():
             setattr(self, name, value)
-        self.path = path
+        self.buffer_key = key
         self.matches = []
         self.message = "Opened"
 
     def cycle_buffer(self, offset):
         self.remember_buffer()
         paths = list(self.buffers)
-        self.activate(paths[(paths.index(self.path) + offset) % len(paths)])
+        self.activate(paths[(paths.index(self.buffer_key) + offset) % len(paths)])
 
     def quit_editor(self):
         self.remember_buffer()
-        original = self.path
-        for path in list(self.buffers):
-            self.activate(path)
+        original = self.buffer_key
+        for key in list(self.buffers):
+            self.activate(key)
             if not self.confirm_leave():
                 self.activate(original)
                 return False
+            if key == original:
+                original = self.buffer_key
         return True
 
     def find(self, *, again=False):
@@ -253,9 +287,17 @@ class Editor:
         self.message = "F3 next match"
 
     def save(self):
-        target = self.path.resolve()
         temporary = None
         try:
+            untitled = isinstance(self.buffer_key, int)
+            target = self.choose_save_path() if untitled else self.path
+            if target is None:
+                self.message = "Save canceled"
+                return False
+            target = target.resolve()
+            if untitled and target in self.buffers:
+                self.message = "Save failed: file already open in another tab"
+                return False
             existing_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
             with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
                 temporary = Path(stream.name)
@@ -263,13 +305,20 @@ class Editor:
             if existing_mode is not None:
                 temporary.chmod(existing_mode)
             os.replace(temporary, target)
-        except (OSError, UnicodeError) as error:
+        except (OSError, RuntimeError, ValueError) as error:
             self.message = f"Save failed: {error}"
             return False
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
+        if untitled:
+            self.buffers = {
+                (target if key == self.buffer_key else key): state
+                for key, state in self.buffers.items()
+            }
+            self.buffer_key = self.path = target
         self.dirty = False
+        self.remember_buffer()
         self.message = "Saved"
         if self.path.suffix in HEADERS:
             imported_symbols.cache_clear()
@@ -325,8 +374,8 @@ class Editor:
         self.left = max(0, min(cursor, max(self.left, cursor - room + 1)))
         self.remember_buffer()
         current = f" [{self.path.name}{'*' if self.dirty else ''}]"
-        others = [f"{path.name}{'*' if state['dirty'] else ''}"
-                  for path, state in self.buffers.items() if path != self.path]
+        others = [f"{state['path'].name}{'*' if state['dirty'] else ''}"
+                  for key, state in self.buffers.items() if key != self.buffer_key]
         self.bar(0, "  ".join([current, *others]), span)
         selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
@@ -338,9 +387,9 @@ class Editor:
                 self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
         if self.extended_keys and sys.platform == "darwin":
-            hints = " ⌘O Open  ⌘S Save  ⌘B Build  ⌘R Run  ⌘F Find  ^N/^P Tabs  ⌘, Settings"
+            hints = " ⌘O Open  ⌘S Save  ⌘B Build  ⌘R Run  ⌘F Find  ^N/^P Tabs  ⌘, Settings  ⌘N New"
         else:
-            hints = " ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  F6 Settings"
+            hints = " ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  F6 Settings  F4 New"
         screen.addstr(height - 1, 0, fit(hints, 0, span))
         y, x = self.row - self.top + 1, gutter + cursor - self.left
         self.draw_matches(y, x, body, span)
@@ -487,6 +536,9 @@ class Editor:
         if self.path.suffix not in C_SOURCES | CPP_SOURCES:
             self.message = "Open a C or C++ source file to configure its build"
             return
+        if isinstance(self.buffer_key, int):
+            self.message = "Save this file before setting its build flags"
+            return
         name, label, example = fields[choice]
         options = file_build_options(self.path)
         current = shlex.join(options.get(name, []))
@@ -536,9 +588,12 @@ class Editor:
         if self.path.suffix not in C_SOURCES | CPP_SOURCES:
             self.message = "Open a C or C++ source file to build"
             return
-        if not self.path.exists() or self.dirty:
+        if isinstance(self.buffer_key, int) or not self.path.exists() or self.dirty:
             if not self.save():
                 return
+        if self.path.suffix not in C_SOURCES | CPP_SOURCES:
+            self.message = "Save with a C or C++ extension to build"
+            return
 
         curses.def_prog_mode()
         self.mouse_mode(False)
@@ -867,6 +922,8 @@ class Editor:
                 self.choose_file()
             elif key == curses.KEY_F2:
                 self.open_prompt()
+            elif key == curses.KEY_F4:
+                self.new_file()
             elif key == "\x13":
                 self.save()
             elif key == "\x03":
@@ -909,16 +966,16 @@ class Editor:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("file", type=Path, nargs="?", default=Path("main.cpp"))
+    parser.add_argument("file", type=Path, nargs="?")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--build", action="store_true", help="build without opening the editor")
     actions.add_argument("--run", action="store_true", help="build and run without opening the editor")
     options = parser.parse_args()
     try:
         if options.run:
-            return run(options.file)
+            return run(options.file or Path("main.cpp"))
         if options.build:
-            build(options.file)
+            build(options.file or Path("main.cpp"))
         else:
             curses.wrapper(lambda screen: Editor(screen, options.file).loop())
         return 0

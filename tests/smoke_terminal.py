@@ -240,6 +240,32 @@ def main():
             app.expect(pexpect.TIMEOUT, timeout=0.3)
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        (root / "main.cpp").write_text("existing content", encoding="utf-8")
+        target = root / "new source.cpp"
+        with pexpect.spawn(command[0], command[1:], cwd=directory, env=env,
+                           encoding="utf-8", timeout=15) as app:
+            app.expect_exact("Untitled-1.cpp")
+            app.expect_exact("New file")
+            app.send("first")
+            app.send("\x1b[110;9u")
+            app.expect_exact("New file")
+            app.send("second")
+            app.sendcontrol("s")
+            app.expect_exact("Save as:")
+            app.sendcontrol("u")
+            app.sendline(str(target))
+            app.expect_exact("Saved")
+            assert target.read_text() == "second"
+            assert (root / "main.cpp").read_text() == "existing content"
+            app.sendcontrol("p")
+            app.sendcontrol("c")
+            app.expect_exact("\x1b]52;c;Zmlyc3Q=\x07")
+            app.sendcontrol("q")
+            app.expect_exact("Unsaved changes")
+            app.sendline("n")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 
