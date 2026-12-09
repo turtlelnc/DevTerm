@@ -89,6 +89,9 @@ def read_source(path):
 class Editor:
     def __init__(self, screen, path):
         self.screen = screen
+        self.mouse_down = False
+        self.mouse_reporting = False
+        self.windows_mouse = None
         self.preferences = load_preferences()
         self.buffers = {}
         self.untitled_count = 0
@@ -328,20 +331,65 @@ class Editor:
         return max(4, len(str(len(self.lines))) + 2) if self.preferences["line_numbers"] else 0
 
     def mouse_mode(self, enabled):
-        mask = curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED
-        curses.mousemask(mask if enabled and self.preferences["mouse"] else 0)
-        if enabled:
+        active = enabled and self.preferences["mouse"]
+        self.mouse_down = False
+        mask = curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED
+        mask |= getattr(curses, "REPORT_MOUSE_POSITION", 0)
+        curses.mousemask(mask if active else 0)
+        if active:
             curses.mouseinterval(0)
+        if os.name != "nt":
+            if active != self.mouse_reporting:
+                sequence = "\x1b[?1002h\x1b[?1006h" if active else "\x1b[?1002l\x1b[?1006l"
+                print(sequence, end="", flush=True)
+                self.mouse_reporting = active
+            return
+        self.windows_mouse = None
+        if active:
+            from windows_mouse import WindowsMouse
+            try:
+                self.windows_mouse = WindowsMouse()
+            except OSError:
+                pass  # Press and release events are still available through curses.
 
-    def click(self):
-        try:
-            _, x, y, _, state = curses.getmouse()
-        except curses.error:
-            return
+    def curses_mouse_event(self):
+        events = []
+        while True:
+            try:
+                events.append(curses.getmouse())
+            except curses.error:
+                break
+            if os.name == "nt":
+                break
+        # ncurses can queue several records behind one KEY_MOUSE in reverse order.
+        for _, x, y, _, state in reversed(events):
+            if state & curses.BUTTON1_RELEASED:
+                action = "release"
+            elif state & curses.BUTTON1_CLICKED:
+                action = "click"
+            elif state & curses.BUTTON1_PRESSED:
+                action = "press"
+            elif state & getattr(curses, "REPORT_MOUSE_POSITION", 0):
+                action = "drag"
+            else:
+                continue
+            self.mouse_event(action, x, y)
+
+    def mouse_event(self, action, x, y):
         height, columns = self.screen.getmaxyx()
-        if (not state & (curses.BUTTON1_PRESSED | curses.BUTTON1_CLICKED)
-                or columns < 16 or not 1 <= y <= height - 3):
+        inside = columns >= 16 and 1 <= y <= height - 3
+        start = action in ("press", "click")
+        if start:
+            self.mouse_down = action == "press" and inside
+            if not inside:
+                return
+        elif not self.mouse_down:
             return
+        if action == "release":
+            self.mouse_down = False
+        if columns < 16 or height < 5:
+            return
+        y = min(height - 3, max(1, y))
         self.row = min(self.top + y - 1, len(self.lines) - 1)
         target = max(0, x - self.gutter_width() + self.left)
         self.col = 0
@@ -352,7 +400,8 @@ class Editor:
                 break
             self.col += 1
             column = next_column
-        self.anchor = None
+        if start:
+            self.anchor = (self.row, self.col) if self.mouse_down else None
         self.message = ""
 
     def draw(self):
@@ -714,6 +763,14 @@ class Editor:
             print("\x1b[>1u" if enabled else "\x1b[<1u", end="", flush=True)
 
     def decode_csi(self, sequence):
+        if sequence.startswith("<") and sequence[-1:] in "Mm":
+            fields = sequence[1:-1].split(";")
+            if len(fields) == 3 and all(field.isdecimal() for field in fields):
+                button, x, y = map(int, fields)
+                if not button & (64 | 3):
+                    action = "release" if sequence.endswith("m") else "drag" if button & 32 else "press"
+                    return "mouse", action, x - 1, y - 1
+            return ("ignored-key",)
         if sequence == "200~":
             return ("paste",)
         if ";" in sequence and sequence[-1:] in "CDHF":
@@ -761,8 +818,29 @@ class Editor:
             elif key != ("ignored-key",):
                 return key
 
+    def read_console_key(self):
+        if self.windows_mouse is None:
+            return self.screen.get_wch()
+        self.screen.timeout(0)
+        try:
+            while True:
+                try:
+                    event = self.windows_mouse.poll()
+                except OSError:
+                    self.windows_mouse = None
+                    break
+                if event is not None:
+                    return event
+                try:
+                    return self.screen.get_wch()
+                except curses.error:
+                    self.windows_mouse.wait(self.windows_mouse.handle, 25)
+        finally:
+            self.screen.timeout(-1)
+        return self.screen.get_wch()
+
     def read_terminal_key(self):
-        key = self.screen.get_wch()
+        key = self.read_console_key()
         if key != "\x1b":
             return key
         self.screen.timeout(40)
@@ -910,7 +988,9 @@ class Editor:
                 if self.path.suffix in CODE_FILES and "include" in pasted:
                     header_symbols(self.path, self.lines)
             elif key == curses.KEY_MOUSE:
-                self.click()
+                self.curses_mouse_event()
+            elif isinstance(key, tuple) and key[0] == "mouse":
+                self.mouse_event(*key[1:])
             elif key == "\x11":
                 if self.quit_editor():
                     return

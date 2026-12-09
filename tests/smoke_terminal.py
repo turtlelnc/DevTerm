@@ -266,6 +266,22 @@ def main():
             app.expect_exact("Unsaved changes")
             app.sendline("n")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "drag.txt"
+        source.write_text("alpha\nbeta", encoding="utf-8")
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=12) as app:
+            app.expect_exact("Opened")
+            app.send("\x1b[<0;7;2M\x1b[<32;7;3M")
+            app.sendcontrol("c")
+            app.expect_exact("\x1b]52;c;cGhhCmJl\x07")
+            app.send("\x1b[<0;8;3m")
+            app.send("X")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text() == "alXa"
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 
