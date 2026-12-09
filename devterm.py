@@ -21,6 +21,7 @@ from devterm_build import (
 )
 from completion import IMPORT, candidates, header_symbols, imported_symbols, symbols
 from highlight import lex
+from file_dialogs import desktop_dialog
 from preferences import OPTIONS, load_preferences, save_preferences
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
@@ -157,6 +158,9 @@ class Editor:
         self.message = "New file"
 
     def native_file_dialog(self, *, save=False):
+        folder = self.path.parent if self.path.parent.is_dir() else Path.cwd()
+        if sys.platform != "darwin":
+            return desktop_dialog(folder, self.path.name, save)
         if save:
             action = 'choose file name with prompt "Save in DevTerm" default name (item 2 of argv)'
         else:
@@ -172,7 +176,6 @@ class Editor:
             'end try\n'
             'end run'
         )
-        folder = self.path.parent if self.path.parent.is_dir() else Path.cwd()
         result = subprocess.run(
             ["/usr/bin/osascript", "-e", script, "--", str(folder), self.path.name],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", check=True,
@@ -181,9 +184,6 @@ class Editor:
         return Path(name) if name else None
 
     def choose_file(self):
-        if sys.platform != "darwin":
-            self.open_prompt()
-            return
         try:
             target = self.native_file_dialog()
         except (OSError, subprocess.CalledProcessError):
@@ -196,11 +196,10 @@ class Editor:
                 self.message = f"Open failed: {error}"
 
     def choose_save_path(self):
-        if sys.platform == "darwin":
-            try:
-                return self.native_file_dialog(save=True)
-            except (OSError, subprocess.CalledProcessError):
-                pass
+        try:
+            return self.native_file_dialog(save=True)
+        except (OSError, subprocess.CalledProcessError):
+            pass
         name = self.prompt("Save as: ", initial=str(self.path))
         if not name:
             return None
@@ -361,7 +360,7 @@ class Editor:
             except OSError:
                 pass  # Press and release events are still available through curses.
 
-    def curses_mouse_event(self):
+    def mouse_events(self):
         events = []
         while True:
             try:
@@ -382,7 +381,7 @@ class Editor:
                 action = "drag"
             else:
                 continue
-            self.mouse_event(action, x, y)
+            yield action, x, y
 
     def mouse_event(self, action, x, y):
         height, columns = self.screen.getmaxyx()
@@ -591,50 +590,56 @@ class Editor:
         return choice == "n" or (choice == "y" and self.save())
 
     def settings(self):
-        fields = {"1": ("compile_flags", "Extra compiler flags", "-O2 -Iinclude"),
-                  "2": ("link_flags", "Extra linker flags", "-lm")}
-        choice = self.prompt("Settings | 1 Compiler flags  2 Linker flags  3 Editor: ")
-        if choice == "3":
-            self.editor_settings()
-            return
-        if choice not in fields:
-            return
-        if self.path.suffix not in C_SOURCES | CPP_SOURCES:
-            self.message = "Open a C or C++ source file to configure its build"
-            return
-        if isinstance(self.buffer_key, int):
-            self.message = "Save this file before setting its build flags"
-            return
-        name, label, example = fields[choice]
-        options = file_build_options(self.path)
-        current = shlex.join(options.get(name, []))
-        value = self.prompt(f"{label} (e.g. {example}; Ctrl+U clears): ", initial=current)
-        if value is not None:
-            options[name] = shlex.split(value)
-            save_file_build_options(self.path, options)
-            self.message = "Build settings saved for current file"
-
-    def editor_settings(self):
-        names = list(OPTIONS)
+        fields = {"compile_flags": ("Compiler flags", "-O2 -Iinclude"),
+                  "link_flags": ("Linker flags", "-lm")}
+        names = [*fields, *OPTIONS]
+        selected = top = 0
         while True:
             self.draw()
             height, columns = self.screen.getmaxyx()
-            if height < len(names) + 3 or columns < 32:
-                self.message = "Resize terminal to open editor settings"
+            if height < 5 or columns < 20:
+                self.message = "Resize terminal to open settings"
                 return
-            self.bar(0, " Editor settings  |  Number to change  Esc to close", columns - 1)
-            for index, name in enumerate(names, 1):
-                label, _ = OPTIONS[name]
-                value = self.preferences[name]
-                display = ("On" if value else "Off") if isinstance(value, bool) else str(value)
-                self.bar(index, f" {index}. {label} [{display}]", columns - 1)
+            span = columns - 1
+            count = height - 2
+            top = min(selected, max(top, selected - count + 1))
+            self.bar(0, " Settings", span)
+            for row in range(1, height - 1):
+                self.screen.addstr(row, 0, " " * span)
+            for row, name in enumerate(names[top:top + count], 1):
+                if name in fields:
+                    text = f" {fields[name][0]}  [current file]"
+                else:
+                    label, _ = OPTIONS[name]
+                    value = self.preferences[name]
+                    display = ("On" if value else "Off") if isinstance(value, bool) else str(value)
+                    text = f" {label} [{display}]"
+                if top + row - 1 == selected:
+                    self.bar(row, text, span)
+                else:
+                    self.screen.addstr(row, 0, fit(text, 0, span))
+            self.bar(height - 1, " Up/Down or Tab   Enter or click to change   Esc back", span)
             self.screen.refresh()
             key = self.read_key()
             if key in ("\x1b", "\x03"):
                 return
-            if not isinstance(key, str) or len(key) != 1 or key not in "12345678":
+            if key in (curses.KEY_UP, curses.KEY_DOWN, "\t", curses.KEY_BTAB):
+                step = -1 if key in (curses.KEY_UP, curses.KEY_BTAB) else 1
+                selected = (selected + step) % len(names)
                 continue
-            name = names[int(key) - 1]
+            events = list(self.mouse_events()) if key == curses.KEY_MOUSE else (
+                [key[1:]] if isinstance(key, tuple) and key[0] == "mouse" else []
+            )
+            clicked = next((y for action, _, y in events
+                            if action in {"press", "click"} and 1 <= y <= min(count, len(names) - top)), None)
+            if clicked is not None:
+                selected = top + clicked - 1
+            elif key not in ("\r", "\n", " ", curses.KEY_ENTER):
+                continue
+            name = names[selected]
+            if name in fields:
+                self.edit_build_flags(name, *fields[name])
+                return
             value = self.preferences[name]
             if isinstance(value, bool):
                 replacement = not value
@@ -649,6 +654,18 @@ class Editor:
             if name == "mouse":
                 self.mouse_mode(True)
             self.message = "Editor settings saved"
+
+    def edit_build_flags(self, name, label, example):
+        if isinstance(self.buffer_key, int) or self.path.suffix not in C_SOURCES | CPP_SOURCES:
+            self.message = "Open or save a C or C++ file before setting its build flags"
+            return
+        options = file_build_options(self.path)
+        current = shlex.join(options.get(name, []))
+        value = self.prompt(f"Extra {label.lower()} (e.g. {example}; Ctrl+U clears): ", initial=current)
+        if value is not None:
+            options[name] = shlex.split(value)
+            save_file_build_options(self.path, options)
+            self.message = "Build settings saved for current file"
 
     def compile(self, execute):
         if self.path.suffix not in C_SOURCES | CPP_SOURCES:
@@ -1011,7 +1028,8 @@ class Editor:
                 if self.path.suffix in CODE_FILES and "include" in pasted:
                     header_symbols(self.path, self.lines)
             elif key == curses.KEY_MOUSE:
-                self.curses_mouse_event()
+                for event in self.mouse_events():
+                    self.mouse_event(*event)
             elif isinstance(key, tuple) and key[0] == "mouse":
                 self.mouse_event(*key[1:])
             elif key == "\x11":

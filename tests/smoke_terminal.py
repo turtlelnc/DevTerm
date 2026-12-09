@@ -15,6 +15,8 @@ def main():
         sys.executable, str(Path(__file__).resolve().parents[1] / "devterm.py"),
     ]
     env = dict(os.environ, TERM="xterm-256color")
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
     with tempfile.TemporaryDirectory() as directory:
         source = Path(directory) / "hello.c"
         with pexpect.spawn(command[0], [*command[1:], str(source)],
@@ -26,7 +28,7 @@ def main():
             assert "puts" in source.read_text()
             app.send("\x1b,")
             app.expect_exact("Compiler flags")
-            app.sendline("1")
+            app.sendline("")
             app.expect_exact("Extra compiler flags")
             app.sendline("-O1")
             app.expect_exact("Build settings saved")
@@ -220,7 +222,7 @@ def main():
         with pexpect.spawn(command[0], [*command[1:], str(source)], env=dict(env, XDG_CONFIG_HOME=str(prefs)),
                            encoding="utf-8", timeout=12) as app:
             app.expect_exact("Opened")
-            app.send("\x1b[<0;8;3M")
+            app.send("\x1b[<0;8;3M\x1b[<0;8;3m")
             app.send("X")
             app.sendcontrol("s")
             app.expect_exact("Saved")
@@ -229,12 +231,11 @@ def main():
             app.sendcontrol("c")
             app.expect_exact("\x1b]52;c;Zmlyc3QKc2VjWG9uZA==\x07")
             app.send("\x1b,")
-            app.expect_exact("3 Editor")
-            app.sendline("3")
+            app.expect_exact("Compiler flags")
             app.expect_exact("Line numbers [On]")
             app.expect_exact("Mouse clicks move the cursor [On]")
-            app.send("1")
-            app.expect_exact("Off]")
+            app.send("\x1b[<0;5;4M")
+            app.expect_exact("Line numbers [Off]")
             assert '"line_numbers": false' in (prefs / "devterm" / "editor.json").read_text()
             app.send("\x1b")
             app.expect(pexpect.TIMEOUT, timeout=0.3)
