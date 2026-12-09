@@ -6,6 +6,7 @@ from collections import ChainMap
 import curses
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import stat
@@ -24,6 +25,10 @@ from preferences import OPTIONS, load_preferences, save_preferences
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 CLOSERS = set(PAIRS.values())
+TYPE_DEFINITION = re.compile(
+    r"\s*(?:class|struct|union|enum(?:\s+(?:class|struct))?)\s+[A-Za-z_]\w*"
+    r"(?:\s+final)?(?:\s*:(?!:)[^;{}()]+)?\s*"
+)
 SELECT_MOTION = {
     curses.KEY_SLEFT: curses.KEY_LEFT, curses.KEY_SRIGHT: curses.KEY_RIGHT,
     curses.KEY_SHOME: curses.KEY_HOME, curses.KEY_SEND: curses.KEY_END,
@@ -896,7 +901,10 @@ class Editor:
             if self.col:
                 if (self.preferences["pairs"] and is_code and PAIRS.get(before[-1]) == after[:1]
                         and self.code_context(line, self.col - 1)):
-                    after = after[1:]
+                    length = 1
+                    if before.endswith("{") and after.startswith("};") and TYPE_DEFINITION.fullmatch(before[:-1]):
+                        length = 2
+                    after = after[length:]
                 self.lines[self.row] = before[:-1] + after
                 self.col -= 1
             elif self.row:
@@ -915,15 +923,18 @@ class Editor:
                 return
         elif isinstance(key, str) and (key.isprintable() or key == "\t"):
             escaped_quote = key in {"'", '"'} and (len(before) - len(before.rstrip("\\"))) % 2
-            if self.preferences["pairs"] and is_code and key in CLOSERS and after.startswith(key) and not escaped_quote:
-                self.col += 1
-                return
+            if self.preferences["pairs"] and is_code and after.startswith(key):
+                if (key in CLOSERS and not escaped_quote) or (key == ";" and before.endswith("}")):
+                    self.col += 1
+                    return
             closing = ""
             if (self.preferences["pairs"] and is_code and key in PAIRS and not escaped_quote
                     and (not after or after[0].isspace() or after[0] in ")]};,")
                     and (key != "'" or not before or not before[-1].isalnum())
                     and self.code_context(line, self.col)):
                 closing = PAIRS[key]
+                if key == "{" and TYPE_DEFINITION.fullmatch(before) and not after.lstrip().startswith(";"):
+                    closing += ";"
             insertion = key
             if key == "\t" and self.preferences["soft_tabs"]:
                 visual = len(before.expandtabs(4))

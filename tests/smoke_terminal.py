@@ -282,6 +282,24 @@ def main():
             assert source.read_text() == "alXa"
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "types.cpp"
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=12) as app:
+            app.expect_exact("New file")
+            app.send("struct Widget {\rint value;")
+            app.send("\x1bOB\x1b[F\r")
+            app.send("enum class State : int {Ready};\r")
+            app.send("void check() {}\r")
+            app.send("typedef struct Legacy {} Legacy;")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            actual = source.read_text()
+            assert actual == ("struct Widget {\n    int value;\n};\n"
+                              "enum class State : int {Ready};\n"
+                              "void check() {}\ntypedef struct Legacy {} Legacy;"), actual
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 
