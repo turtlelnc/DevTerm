@@ -431,7 +431,7 @@ class Editor:
         height, columns = self.screen.getmaxyx()
         body = max(1, height - 3)
         if direction in ("up", "down"):
-            step = -3 if direction == "up" else 3
+            step = -1 if direction == "up" else 1
             self.top = min(max(0, self.top + step), self.scroll_limit(body))
         else:
             room = max(1, columns - 1 - self.gutter_width())
