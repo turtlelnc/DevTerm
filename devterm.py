@@ -583,16 +583,21 @@ class Editor:
                 self.screen.addstr(y, gutter + column - self.left, line[offset], attr)
 
     def sticky_scopes(self, body):
-        limit = min(3, body // 4)
+        limit = body // 2
         if not limit or not self.top or self.path.suffix not in CODE_FILES:
             return []
         self.build_brackets(self.top - 1)
         stack = self.bracket_rows[self.top - 1][1]
         scopes = []
-        while stack and len(scopes) < limit:
-            char, position, _, stack = stack
-            if char == "{" and (not scopes or scopes[-1][0] != position[0]):
-                scopes.append(position)
+        outermost = None
+        while stack:
+            char, (row, _), _, stack = stack
+            if char == "{" and row != outermost:
+                outermost = row
+                if len(scopes) < limit:
+                    scopes.append(row)
+        if limit > 1 and scopes and scopes[-1] != outermost:
+            scopes[-1] = outermost
         return list(reversed(scopes))
 
     def draw(self):
@@ -631,9 +636,9 @@ class Editor:
         others = [f"{state['path'].name}{'*' if state['dirty'] else ''}"
                   for key, state in self.buffers.items() if key != self.buffer_key]
         self.bar(0, "  ".join([current, *others]), span)
-        for y, (row, column) in enumerate(scopes, 1):
+        for y, row in enumerate(scopes, 1):
             number = f"{row + 1:>{gutter - 2}}  " if gutter else ""
-            source = self.lines[row][:column + 1]
+            source = self.lines[row]
             screen.addstr(y, 0, number + fit(source, 0, room), curses.A_DIM | curses.A_BOLD)
         names = None
         if self.preferences["highlight"] and self.path.suffix in CODE_FILES:
