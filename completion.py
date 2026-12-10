@@ -202,9 +202,13 @@ def header_symbols(path, lines):
 
 
 class SymbolIndex:
-    def __init__(self, path=None, lines=()):
+    def __init__(self, path=None, lines=(), *, scan_headers=True):
         self.local = declarations(lines, path.suffix not in C_SOURCES) if path else {}
-        self.imported = header_symbols(path, lines) if path else {}
+        refs = header_references(lines) if scan_headers else ()
+        self.roots = include_roots(path) if path and scan_headers and (refs or any(
+            line.lstrip().startswith("#") and "include" in line for line in lines
+        )) else ()
+        self.imported = imported_symbols(refs, path.parent, self.roots, path.suffix not in C_SOURCES) if refs else {}
         local_names = {name: kind for name, (kind, _) in self.local.items()}
         self.styles = ChainMap(local_names, self.imported)
         self.names = ChainMap(self.styles, dict.fromkeys(KEYWORDS, "kw"))
@@ -233,7 +237,7 @@ def candidates(before, after, path, lines, in_code, row, recent, index=None):
     if include:
         delimiter, prefix = include.groups()
         closing = ">" if delimiter == "<" else '"'
-        roots = include_roots(path)
+        roots = index.roots if index is not None else include_roots(path)
         if delimiter == '"':
             roots = (path.parent, *roots)
         parent, separator, _ = prefix.rpartition("/")

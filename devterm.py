@@ -2,6 +2,7 @@
 """A small full-screen terminal editor for single-file C and C++ programs."""
 import argparse
 import base64
+from concurrent.futures import Future
 import curses
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import stat
 import sys
 import subprocess
 import tempfile
+from threading import Thread
 import time
 import unicodedata
 
@@ -46,7 +48,7 @@ CSI_KEYS = {
 COMMAND_KEYS = {
     "a": "\x01", "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", "n": curses.KEY_F4, ",": curses.KEY_F6,
 }
-BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale")
+BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale", "index_revision")
 NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
 PASTE_END = "\x1b[201~"
@@ -96,6 +98,7 @@ def read_source(path):
 class Editor:
     def __init__(self, screen, path):
         self.screen = screen
+        self.index_job = None
         self.mouse_down = False
         self.mouse_reporting = False
         self.windows_mouse = None
@@ -152,6 +155,7 @@ class Editor:
         self.syntax = []
         self.symbol_index = EMPTY_INDEX
         self.index_stale = True
+        self.index_revision = object()
         self.anchor = None
         self.matches = []
         self.selected = 0
@@ -337,7 +341,8 @@ class Editor:
             imported_symbols.cache_clear()
             for state in self.buffers.values():
                 state["index_stale"] = True
-            self.index_stale = True
+                state["index_revision"] = object()
+            self.mark_index_stale()
         return True
 
     def gutter_width(self):
@@ -417,17 +422,48 @@ class Editor:
             self.anchor = (self.row, self.col) if self.mouse_down else None
         self.message = ""
 
+    def mark_index_stale(self):
+        self.index_stale = True
+        self.index_revision = object()
+
     def invalidate_syntax(self, row):
         del self.syntax[row:]
-        self.index_stale = True
+        self.mark_index_stale()
 
-    def refresh_index(self):
-        if self.index_stale and self.path.suffix in CODE_FILES:
-            self.symbol_index = SymbolIndex(self.path, tuple(self.lines))
+    def index_small_buffer(self):
+        # A few local declarations are cheap; use the worker for header discovery
+        # and for larger documents.
+        if (self.index_stale and self.path.suffix in CODE_FILES and len(self.lines) < 100
+                and not any(line.lstrip().startswith("#") and "include" in line for line in self.lines)
+                and sum(map(len, self.lines)) < 16000):
+            self.symbol_index = SymbolIndex(self.path, tuple(self.lines), scan_headers=False)
             self.index_stale = False
 
-    def large_buffer(self):
-        return len(self.lines) >= 4000
+    def begin_index(self):
+        future = Future()
+        self.index_job = (self.index_revision, future)
+        path, lines = self.path, tuple(self.lines)
+
+        def analyze():
+            try:
+                future.set_result(SymbolIndex(path, lines))
+            except Exception as error:
+                future.set_exception(error)
+
+        Thread(target=analyze, name="devterm-symbol-index", daemon=True).start()
+
+    def collect_index(self):
+        revision, future = self.index_job
+        self.index_job = None
+        if revision is not self.index_revision:
+            return False
+        self.index_stale = False
+        try:
+            self.symbol_index = future.result()
+        except Exception as error:
+            self.message = f"Index unavailable: {error}"
+            return False
+        return True
 
     def draw(self):
         screen = self.screen
@@ -453,8 +489,7 @@ class Editor:
         self.bar(0, "  ".join([current, *others]), span)
         names = None
         if self.preferences["highlight"] and self.path.suffix in CODE_FILES:
-            if not self.large_buffer():
-                self.refresh_index()
+            self.index_small_buffer()
             names = self.symbol_index.styles
         selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
@@ -684,7 +719,7 @@ class Editor:
         if value is not None:
             options[name] = shlex.split(value)
             save_file_build_options(self.path, options)
-            self.index_stale = True
+            self.mark_index_stale()
             self.message = "Build settings saved for current file"
 
     def compile(self, execute):
@@ -771,14 +806,13 @@ class Editor:
                 return False
         return True
 
-    def complete_identifier(self, *, explicit=False):
+    def complete_identifier(self):
         self.matches = []
         self.selected = 0
         if self.path.suffix not in CODE_FILES or self.selection():
             return
-        if explicit or not self.large_buffer():
-            self.refresh_index()
         line = self.lines[self.row]
+        self.index_small_buffer()
         self.prefix_length, self.matches = candidates(
             line[:self.col], line[self.col:], self.path, self.lines,
             self.code_context(line, self.col), self.row, self.completion_history, self.symbol_index,
@@ -1040,17 +1074,25 @@ class Editor:
         motion = {curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_UP, curses.KEY_DOWN,
                   curses.KEY_HOME, curses.KEY_END, curses.KEY_PPAGE, curses.KEY_NPAGE}
         refresh_completion = False
+        redraw = True
         while True:
-            self.draw()
-            deferred = (self.large_buffer() and self.index_stale and self.path.suffix in CODE_FILES
-                        and (self.preferences["highlight"] or self.preferences["completion"]))
-            if deferred:
+            if redraw:
+                self.draw()
+            redraw = True
+            if self.index_job and self.index_job[1].done():
+                if self.collect_index() and refresh_completion:
+                    self.complete_identifier()
+                self.draw()
+            pending = self.index_stale and self.path.suffix in CODE_FILES and (
+                self.preferences["highlight"] or self.preferences["completion"] or refresh_completion
+            )
+            if pending or self.index_job:
                 try:
-                    key = self.read_key(180)
+                    key = self.read_key(30 if self.index_job else 120)
                 except curses.error:
-                    self.refresh_index()
-                    if refresh_completion:
-                        self.complete_identifier()
+                    if pending and self.index_job is None:
+                        self.begin_index()
+                    redraw = False
                     continue
             else:
                 key = self.read_key()
@@ -1096,7 +1138,8 @@ class Editor:
             elif key in (curses.KEY_F5, curses.KEY_F9, "\x02", "\x12"):
                 self.compile(execute=key in (curses.KEY_F5, "\x12"))
             elif key in ("\0", curses.KEY_F8):
-                self.complete_identifier(explicit=True)
+                self.complete_identifier()
+                refresh_completion = True
             elif key == curses.KEY_F6:
                 try:
                     self.settings()

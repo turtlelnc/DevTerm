@@ -1,5 +1,5 @@
 """C/C++ symbol extraction from a recoverable syntax tree."""
-from functools import lru_cache
+from threading import local
 
 try:
     from tree_sitter import Language, Parser
@@ -22,12 +22,19 @@ IDENTIFIERS = {"identifier", "field_identifier", "type_identifier", "namespace_i
 UNWRAP_WITHOUT_FIELD = {"parenthesized_declarator", "reference_declarator", "attributed_declarator"}
 
 
-@lru_cache(maxsize=2)
+_parsers = local()
+
+
 def parser_for(cpp):
     if Parser is None:
         return None
-    grammar = tree_sitter_cpp if cpp else tree_sitter_c
-    return Parser(Language(grammar.language()))
+    parsers = getattr(_parsers, "by_language", None)
+    if parsers is None:
+        parsers = _parsers.by_language = {}
+    if cpp not in parsers:
+        grammar = tree_sitter_cpp if cpp else tree_sitter_c
+        parsers[cpp] = Parser(Language(grammar.language()))
+    return parsers[cpp]
 
 
 def declarator_names(node, kind):
