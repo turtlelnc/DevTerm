@@ -2,6 +2,7 @@
 """A small full-screen terminal editor for single-file C and C++ programs."""
 import argparse
 import base64
+from bisect import bisect_right
 from concurrent.futures import Future
 import curses
 import os
@@ -70,6 +71,8 @@ def width(text):
 
 def fit(text, left, size, column=0):
     """Clip a line by terminal cells, preserving tab stops."""
+    if text.isascii() and text.isprintable():
+        return text[max(0, left - column):max(0, left + size - column)]
     parts = []
     for character in text:
         rendered = cells(character, column)
@@ -99,6 +102,8 @@ class Editor:
     def __init__(self, screen, path):
         self.screen = screen
         self.index_job = None
+        self.paint_index = None
+        self.visible_spans = {}
         self.mouse_down = False
         self.mouse_reporting = False
         self.windows_mouse = None
@@ -477,9 +482,12 @@ class Editor:
         body = height - 3
         gutter = self.gutter_width()
         room = span - gutter
-        cursor = 0
-        for char in self.lines[self.row][:self.col]:
-            cursor += width(cells(char, cursor))
+        prefix = self.lines[self.row][:self.col]
+        cursor = len(prefix)
+        if not prefix.isascii() or not prefix.isprintable():
+            cursor = 0
+            for char in prefix:
+                cursor += width(cells(char, cursor))
         self.top = max(0, min(self.row, max(self.top, self.row - body + 1)))
         self.left = max(0, min(cursor, max(self.left, cursor - room + 1)))
         self.remember_buffer()
@@ -534,8 +542,19 @@ class Editor:
             self.syntax.append(lex(self.lines[len(self.syntax)], state))
         spans = self.syntax[index][0]
         if names is not None:
+            if self.paint_index is not self.symbol_index:
+                self.paint_index = self.symbol_index
+                self.visible_spans.clear()
             state = self.syntax[index - 1][1] if index else None
-            spans, _ = lex(line, state, names)
+            key = (line, state)
+            if key not in self.visible_spans:
+                if len(self.visible_spans) >= 256:
+                    self.visible_spans.clear()
+                self.visible_spans[key] = lex(line, state, names)[0]
+            spans = self.visible_spans[key]
+        if line.isascii() and line.isprintable():
+            self.paint_ascii_line(y, gutter, room, line, spans)
+            return
         start = column = 0
         for left, right, style in [*spans, (len(line), len(line), None)]:
             attr = self.styles.get(style, 0) if self.preferences["highlight"] else 0
@@ -548,6 +567,25 @@ class Editor:
                 for char in segment:
                     column += width(cells(char, column))
             start = right
+
+    def paint_ascii_line(self, y, gutter, room, line, spans):
+        left = self.left
+        edge = left + room
+        visible = line[left:edge]
+        if not visible:
+            return
+        self.screen.addstr(y, gutter, visible)
+        if not self.preferences["highlight"]:
+            return
+        start = bisect_right(spans, left, key=lambda span: span[1])
+        for index in range(start, len(spans)):
+            first, last, style = spans[index]
+            if first >= edge:
+                break
+            first, last = max(first, left), min(last, edge)
+            attr = self.styles.get(style, 0)
+            if attr and first < last:
+                self.screen.addstr(y, gutter + first - left, line[first:last], attr)
 
     def selection(self):
         cursor = (self.row, self.col)
