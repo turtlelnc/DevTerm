@@ -1,4 +1,6 @@
 """Prefix completion for C and C++ source buffers."""
+from bisect import bisect_left
+from collections import ChainMap
 from functools import lru_cache
 from pathlib import Path
 import re
@@ -199,7 +201,29 @@ def header_symbols(path, lines):
     return imported_symbols(references, path.parent, include_roots(path), path.suffix not in C_SOURCES) if references else {}
 
 
-def candidates(before, after, path, lines, in_code, row, recent):
+class SymbolIndex:
+    def __init__(self, path=None, lines=()):
+        self.local = declarations(lines, path.suffix not in C_SOURCES) if path else {}
+        self.imported = header_symbols(path, lines) if path else {}
+        local_names = {name: kind for name, (kind, _) in self.local.items()}
+        self.styles = ChainMap(local_names, self.imported)
+        self.names = ChainMap(self.styles, dict.fromkeys(KEYWORDS, "kw"))
+        self.sorted_names = sorted(name for name in self.names if not name.startswith("__"))
+
+    def matching(self, prefix):
+        start = bisect_left(self.sorted_names, prefix)
+        for pos in range(start, len(self.sorted_names)):
+            name = self.sorted_names[pos]
+            if not name.startswith(prefix):
+                break
+            if name != prefix:
+                yield name
+
+
+EMPTY_INDEX = SymbolIndex()
+
+
+def candidates(before, after, path, lines, in_code, row, recent, index=None):
     directive = DIRECTIVE.fullmatch(before)
     if directive:
         prefix = directive[1]
@@ -229,11 +253,9 @@ def candidates(before, after, path, lines, in_code, row, recent):
     if not in_code or not prefix or (after and (after[0].isalnum() or after[0] == "_")):
         return 0, []
     word = prefix[0]
-    local = declarations(tuple(lines), path.suffix not in C_SOURCES)
-    imported = header_symbols(path, lines)
-    names = dict.fromkeys(KEYWORDS, "kw")
-    names.update(imported)
-    names.update((name, item[0]) for name, item in local.items())
+    if index is None:
+        index = SymbolIndex(path, tuple(lines))
+    local, imported = index.local, index.imported
     qualified = before[:prefix.start()].endswith("::")
 
     def rank(name):
@@ -244,5 +266,4 @@ def candidates(before, after, path, lines, in_code, row, recent):
             origin = 0 if name in local and location <= row else 1 if name in local else 2 if name in imported else 3
         return origin, -recent.get(name, 0), abs(row - location), len(name), name
 
-    matches = (name for name in names if name.startswith(word) and name != word and not name.startswith("__"))
-    return len(word), [(name, names[name], name, "") for name in sorted(matches, key=rank)]
+    return len(word), [(name, index.names[name], name, "") for name in sorted(index.matching(word), key=rank)]

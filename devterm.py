@@ -2,7 +2,6 @@
 """A small full-screen terminal editor for single-file C and C++ programs."""
 import argparse
 import base64
-from collections import ChainMap
 import curses
 import os
 from pathlib import Path
@@ -13,13 +12,14 @@ import stat
 import sys
 import subprocess
 import tempfile
+import time
 import unicodedata
 
 from devterm_build import (
     BuildError, CPP_SOURCES, C_SOURCES, HEADERS, build, file_build_options, run,
     save_file_build_options,
 )
-from completion import IMPORT, candidates, header_symbols, imported_symbols, symbols
+from completion import EMPTY_INDEX, SymbolIndex, candidates, imported_symbols
 from highlight import lex
 from file_dialogs import desktop_dialog
 from preferences import OPTIONS, load_preferences, save_preferences
@@ -46,7 +46,7 @@ CSI_KEYS = {
 COMMAND_KEYS = {
     "a": "\x01", "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", "n": curses.KEY_F4, ",": curses.KEY_F6,
 }
-BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty")
+BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale")
 NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
 PASTE_END = "\x1b[201~"
@@ -150,6 +150,8 @@ class Editor:
         self.path, self.lines, self.newline, self.encoding = path, lines, newline, encoding
         self.row = self.col = self.top = self.left = 0
         self.syntax = []
+        self.symbol_index = EMPTY_INDEX
+        self.index_stale = True
         self.anchor = None
         self.matches = []
         self.selected = 0
@@ -333,6 +335,9 @@ class Editor:
         self.message = "Saved"
         if self.path.suffix in HEADERS:
             imported_symbols.cache_clear()
+            for state in self.buffers.values():
+                state["index_stale"] = True
+            self.index_stale = True
         return True
 
     def gutter_width(self):
@@ -412,6 +417,18 @@ class Editor:
             self.anchor = (self.row, self.col) if self.mouse_down else None
         self.message = ""
 
+    def invalidate_syntax(self, row):
+        del self.syntax[row:]
+        self.index_stale = True
+
+    def refresh_index(self):
+        if self.index_stale and self.path.suffix in CODE_FILES:
+            self.symbol_index = SymbolIndex(self.path, tuple(self.lines))
+            self.index_stale = False
+
+    def large_buffer(self):
+        return len(self.lines) >= 4000
+
     def draw(self):
         screen = self.screen
         screen.erase()
@@ -436,7 +453,9 @@ class Editor:
         self.bar(0, "  ".join([current, *others]), span)
         names = None
         if self.preferences["highlight"] and self.path.suffix in CODE_FILES:
-            names = ChainMap(symbols(tuple(self.lines), self.path.suffix not in C_SOURCES), header_symbols(self.path, self.lines))
+            if not self.large_buffer():
+                self.refresh_index()
+            names = self.symbol_index.styles
         selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
             if gutter:
@@ -549,7 +568,7 @@ class Editor:
         (first, start), (last, end) = selection
         self.lines[first:last + 1] = [self.lines[first][:start] + self.lines[last][end:]]
         self.row, self.col = first, start
-        del self.syntax[first:]
+        self.invalidate_syntax(first)
         self.dirty = True
         self.message = ""
         return True
@@ -665,6 +684,7 @@ class Editor:
         if value is not None:
             options[name] = shlex.split(value)
             save_file_build_options(self.path, options)
+            self.index_stale = True
             self.message = "Build settings saved for current file"
 
     def compile(self, execute):
@@ -733,7 +753,7 @@ class Editor:
         parts[0] = line[:self.col] + parts[0]
         parts[-1] += line[self.col:]
         self.lines[self.row:self.row + 1] = parts
-        del self.syntax[self.row:]
+        self.invalidate_syntax(self.row)
         self.row += inserted_rows
         self.col = column
         self.dirty = True
@@ -751,15 +771,17 @@ class Editor:
                 return False
         return True
 
-    def complete_identifier(self):
+    def complete_identifier(self, *, explicit=False):
         self.matches = []
         self.selected = 0
         if self.path.suffix not in CODE_FILES or self.selection():
             return
+        if explicit or not self.large_buffer():
+            self.refresh_index()
         line = self.lines[self.row]
         self.prefix_length, self.matches = candidates(
             line[:self.col], line[self.col:], self.path, self.lines,
-            self.code_context(line, self.col), self.row, self.completion_history,
+            self.code_context(line, self.col), self.row, self.completion_history, self.symbol_index,
         )
 
     def accept_completion(self):
@@ -773,7 +795,7 @@ class Editor:
         if kind == "hdr":
             self.col += len(closing) or 1
         self.matches = []
-        del self.syntax[self.row:]
+        self.invalidate_syntax(self.row)
         self.dirty = True
         self.message = ""
 
@@ -840,9 +862,9 @@ class Editor:
             return chr(value)
         return ("ignored-key",)
 
-    def read_key(self):
+    def read_key(self, timeout_ms=-1):
         while True:
-            key = self.read_terminal_key()
+            key = self.read_terminal_key(timeout_ms)
             if key == ("keyboard-supported",):
                 if self.waiting_for_keys:
                     self.waiting_for_keys = False
@@ -852,9 +874,14 @@ class Editor:
             elif key != ("ignored-key",):
                 return key
 
-    def read_console_key(self):
+    def read_console_key(self, timeout_ms):
         if self.windows_mouse is None:
-            return self.screen.get_wch()
+            self.screen.timeout(timeout_ms)
+            try:
+                return self.screen.get_wch()
+            finally:
+                self.screen.timeout(-1)
+        deadline = time.monotonic() + timeout_ms / 1000 if timeout_ms >= 0 else None
         self.screen.timeout(0)
         try:
             while True:
@@ -868,13 +895,15 @@ class Editor:
                 try:
                     return self.screen.get_wch()
                 except curses.error:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise
                     self.windows_mouse.wait(self.windows_mouse.handle, 25)
         finally:
             self.screen.timeout(-1)
         return self.screen.get_wch()
 
-    def read_terminal_key(self):
-        key = self.read_console_key()
+    def read_terminal_key(self, timeout_ms=-1):
+        key = self.read_console_key(timeout_ms)
         if key != "\x1b":
             return key
         self.screen.timeout(40)
@@ -961,7 +990,7 @@ class Editor:
             self.col += len(insertion)
         else:
             return
-        del self.syntax[min(changed_row, self.row):]
+        self.invalidate_syntax(min(changed_row, self.row))
         self.dirty = True
         self.message = ""
 
@@ -1010,9 +1039,22 @@ class Editor:
     def read_commands(self):
         motion = {curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_UP, curses.KEY_DOWN,
                   curses.KEY_HOME, curses.KEY_END, curses.KEY_PPAGE, curses.KEY_NPAGE}
+        refresh_completion = False
         while True:
             self.draw()
-            key = self.read_key()
+            deferred = (self.large_buffer() and self.index_stale and self.path.suffix in CODE_FILES
+                        and (self.preferences["highlight"] or self.preferences["completion"]))
+            if deferred:
+                try:
+                    key = self.read_key(180)
+                except curses.error:
+                    self.refresh_index()
+                    if refresh_completion:
+                        self.complete_identifier()
+                    continue
+            else:
+                key = self.read_key()
+            refresh_completion = False
             if self.matches:
                 if key in (curses.KEY_UP, curses.KEY_DOWN):
                     step = -1 if key == curses.KEY_UP else 1
@@ -1025,8 +1067,6 @@ class Editor:
             if key == ("paste",):
                 pasted = self.read_paste()
                 self.insert_paste(pasted)
-                if self.path.suffix in CODE_FILES and "include" in pasted:
-                    header_symbols(self.path, self.lines)
             elif key == curses.KEY_MOUSE:
                 for event in self.mouse_events():
                     self.mouse_event(*event)
@@ -1056,7 +1096,7 @@ class Editor:
             elif key in (curses.KEY_F5, curses.KEY_F9, "\x02", "\x12"):
                 self.compile(execute=key in (curses.KEY_F5, "\x12"))
             elif key in ("\0", curses.KEY_F8):
-                self.complete_identifier()
+                self.complete_identifier(explicit=True)
             elif key == curses.KEY_F6:
                 try:
                     self.settings()
@@ -1077,12 +1117,10 @@ class Editor:
                 self.anchor = None
             else:
                 self.edit(key)
-                if key in ('"', '>') and self.path.suffix in CODE_FILES:
-                    if IMPORT.match(self.lines[self.row]):
-                        header_symbols(self.path, self.lines)
                 if (self.preferences["completion"] and isinstance(key, str)
                         and (key.isalnum() or key in "_#<\"/")):
                     self.complete_identifier()
+                    refresh_completion = True
 
 
 def main():
