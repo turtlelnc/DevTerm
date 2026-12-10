@@ -119,6 +119,7 @@ class Editor:
         self.visible_spans = {}
         self.mouse_down = False
         self.cursor_visible = True
+        self.sticky_count = 0
         self.mouse_reporting = False
         self.windows_mouse = None
         self.preferences = load_preferences()
@@ -447,7 +448,8 @@ class Editor:
             self.scroll(action)
             return
         height, columns = self.screen.getmaxyx()
-        inside = columns >= 16 and 1 <= y <= height - 3
+        first_text_row = self.sticky_count + 1
+        inside = columns >= 16 and first_text_row <= y <= height - 3
         start = action in ("press", "click")
         if start:
             self.mouse_down = action == "press" and inside
@@ -459,8 +461,8 @@ class Editor:
             self.mouse_down = False
         if columns < 16 or height < 5:
             return
-        y = min(height - 3, max(1, y))
-        self.row = min(self.top + y - 1, len(self.lines) - 1)
+        y = min(height - 3, max(first_text_row, y))
+        self.row = min(self.top + y - first_text_row, len(self.lines) - 1)
         target = max(0, x - self.gutter_width() + self.left)
         self.col = 0
         column = 0
@@ -580,6 +582,19 @@ class Editor:
                     attr |= curses.A_REVERSE
                 self.screen.addstr(y, gutter + column - self.left, line[offset], attr)
 
+    def sticky_scopes(self, body):
+        limit = min(3, body // 4)
+        if not limit or not self.top or self.path.suffix not in CODE_FILES:
+            return []
+        self.build_brackets(self.top - 1)
+        stack = self.bracket_rows[self.top - 1][1]
+        scopes = []
+        while stack and len(scopes) < limit:
+            char, position, _, stack = stack
+            if char == "{" and (not scopes or scopes[-1][0] != position[0]):
+                scopes.append(position)
+        return list(reversed(scopes))
+
     def draw(self):
         screen = self.screen
         screen.erase()
@@ -599,28 +614,44 @@ class Editor:
             self.top = min(max(self.top, self.row - body + margin + 1), max(0, self.row - margin))
             self.top = min(self.top, self.scroll_limit(body))
             self.left = max(0, min(cursor, max(self.left, cursor - room + 1)))
+        scopes = self.sticky_scopes(body)
+        if not self.browsing:
+            while scopes:
+                visible_rows = body - len(scopes)
+                margin = min(5, (visible_rows - 1) // 2)
+                top = min(self.scroll_limit(body), self.row - visible_rows + margin + 1)
+                if top <= self.top:
+                    break
+                self.top = top
+                scopes = self.sticky_scopes(body)
+        self.sticky_count = len(scopes)
+        text_rows = body - self.sticky_count
         self.remember_buffer()
         current = f" [{self.path.name}{'*' if self.dirty else ''}]"
         others = [f"{state['path'].name}{'*' if state['dirty'] else ''}"
                   for key, state in self.buffers.items() if key != self.buffer_key]
         self.bar(0, "  ".join([current, *others]), span)
+        for y, (row, column) in enumerate(scopes, 1):
+            number = f"{row + 1:>{gutter - 2}}  " if gutter else ""
+            source = self.lines[row][:column + 1]
+            screen.addstr(y, 0, number + fit(source, 0, room), curses.A_DIM | curses.A_BOLD)
         names = None
         if self.preferences["highlight"] and self.path.suffix in CODE_FILES:
             self.index_small_buffer()
             names = self.symbol_index.styles
         pair = ()
         if names is not None:
-            self.build_brackets(min(len(self.lines) - 1, self.top + body - 1))
+            self.build_brackets(min(len(self.lines) - 1, self.top + text_rows - 1))
             for candidate in ((self.row, self.col), (self.row, self.col - 1)):
                 partner = self.bracket_pairs.get(candidate)
                 if partner is not None:
                     pair = (candidate, partner)
                     break
         selection = self.selection()
-        for y, line in enumerate(self.lines[self.top:self.top + body], 1):
+        for y, line in enumerate(self.lines[self.top:self.top + text_rows], self.sticky_count + 1):
             if gutter:
-                screen.addstr(y, 0, f"{self.top + y:>{gutter - 2}}  ", curses.A_DIM)
-            index = self.top + y - 1
+                screen.addstr(y, 0, f"{self.top + y - self.sticky_count:>{gutter - 2}}  ", curses.A_DIM)
+            index = self.top + y - self.sticky_count - 1
             self.paint_line(y, gutter, room, line, index, names)
             if names is not None:
                 self.paint_brackets(y, gutter, room, line, index, pair)
@@ -632,8 +663,8 @@ class Editor:
         else:
             hints = " ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  F6 Settings  F4 New"
         screen.addstr(height - 1, 0, fit(hints, 0, span))
-        y, x = self.row - self.top + 1, gutter + cursor - self.left
-        visible = 1 <= y <= body and gutter <= x < span
+        y, x = self.row - self.top + self.sticky_count + 1, gutter + cursor - self.left
+        visible = self.sticky_count + 1 <= y <= body and gutter <= x < span
         if visible != self.cursor_visible:
             try:
                 curses.curs_set(int(visible))
@@ -648,7 +679,7 @@ class Editor:
     def draw_matches(self, y, x, body, span):
         if not self.matches:
             return
-        below, above = body - y, y - 1
+        below, above = body - y, y - 1 - self.sticky_count
         count = min(6, len(self.matches), max(below, above))
         if count == 0:
             return
