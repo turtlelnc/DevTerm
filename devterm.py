@@ -2,7 +2,7 @@
 """A small full-screen terminal editor for single-file C and C++ programs."""
 import argparse
 import base64
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from concurrent.futures import Future
 import curses
 import os
@@ -29,6 +29,10 @@ from preferences import OPTIONS, load_preferences, save_preferences
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 CLOSERS = set(PAIRS.values())
+BRACKETS = re.compile(r"[(){}\[\]]")
+BRACKET_CLOSE = {")": "(", "]": "[", "}": "{"}
+BRACKET_COLORS = ("bracket-yellow", "bracket-magenta", "bracket-cyan", "bracket-green")
+WHEEL = ("up", "down", "left", "right")
 TYPE_DEFINITION = re.compile(
     r"\s*(?:class|struct|union|enum(?:\s+(?:class|struct))?)\s+[A-Za-z_]\w*"
     r"(?:\s+final)?(?:\s*:(?!:)[^;{}()]+)?\s*"
@@ -49,7 +53,7 @@ CSI_KEYS = {
 COMMAND_KEYS = {
     "a": "\x01", "b": "\x02", "r": "\x12", "s": "\x13", "o": "\x0f", "c": "\x03", "f": "\x06", "n": curses.KEY_F4, ",": curses.KEY_F6,
 }
-BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale", "index_revision")
+BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale", "index_revision", "browsing", "bracket_rows", "bracket_pairs")
 NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
 PASTE_END = "\x1b[201~"
@@ -67,6 +71,15 @@ def width(text):
     return sum(0 if unicodedata.category(c) in {"Mn", "Me"} else
                2 if unicodedata.east_asian_width(c) in {"W", "F"} else 1
                for c in text)
+
+
+def visual_column(text):
+    if text.isascii() and text.isprintable():
+        return len(text)
+    column = 0
+    for char in text:
+        column += width(cells(char, column))
+    return column
 
 
 def fit(text, left, size, column=0):
@@ -105,6 +118,7 @@ class Editor:
         self.paint_index = None
         self.visible_spans = {}
         self.mouse_down = False
+        self.cursor_visible = True
         self.mouse_reporting = False
         self.windows_mouse = None
         self.preferences = load_preferences()
@@ -127,6 +141,8 @@ class Editor:
                 "directive": curses.COLOR_WHITE,
                 "type": curses.COLOR_CYAN, "function": curses.COLOR_GREEN,
                 "macro": curses.COLOR_YELLOW, "namespace": curses.COLOR_BLUE,
+                **dict(zip(BRACKET_COLORS, (curses.COLOR_YELLOW, curses.COLOR_MAGENTA,
+                                            curses.COLOR_CYAN, curses.COLOR_GREEN))),
             }.items(), 1):
                 curses.init_pair(number, color, curses.COLOR_BLACK)
                 weight = curses.A_BOLD if style in {"type", "function", "macro", "namespace"} else 0
@@ -157,6 +173,9 @@ class Editor:
         self.buffer_key = key
         self.path, self.lines, self.newline, self.encoding = path, lines, newline, encoding
         self.row = self.col = self.top = self.left = 0
+        self.browsing = False
+        self.bracket_rows = []
+        self.bracket_pairs = {}
         self.syntax = []
         self.symbol_index = EMPTY_INDEX
         self.index_stale = True
@@ -302,6 +321,7 @@ class Editor:
         if found < 0:
             self.message = f"No matches for {query}"
             return
+        self.browsing = False
         self.row = text.count("\n", 0, found)
         column = found - text.rfind("\n", 0, found) - 1
         self.anchor = (self.row, column)
@@ -358,6 +378,8 @@ class Editor:
         self.mouse_down = False
         mask = curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED
         mask |= getattr(curses, "REPORT_MOUSE_POSITION", 0)
+        for number in range(4, 8):
+            mask |= getattr(curses, f"BUTTON{number}_PRESSED", 0)
         curses.mousemask(mask if active else 0)
         if active:
             curses.mouseinterval(0)
@@ -386,7 +408,13 @@ class Editor:
                 break
         # ncurses can queue several records behind one KEY_MOUSE in reverse order.
         for _, x, y, _, state in reversed(events):
-            if state & curses.BUTTON1_RELEASED:
+            wheel = next((i for i in range(4)
+                          if state & getattr(curses, f"BUTTON{i + 4}_PRESSED", 0)), None)
+            if wheel is not None:
+                if wheel < 2 and state & getattr(curses, "BUTTON_SHIFT", 0):
+                    wheel += 2
+                action = WHEEL[wheel]
+            elif state & curses.BUTTON1_RELEASED:
                 action = "release"
             elif state & curses.BUTTON1_CLICKED:
                 action = "click"
@@ -398,7 +426,26 @@ class Editor:
                 continue
             yield action, x, y
 
+    def scroll(self, direction):
+        height, columns = self.screen.getmaxyx()
+        body = max(1, height - 3)
+        if direction in ("up", "down"):
+            step = -3 if direction == "up" else 3
+            self.top = min(max(0, self.top + step), self.scroll_limit(body))
+        else:
+            room = max(1, columns - 1 - self.gutter_width())
+            longest = max((visual_column(line) for line in self.lines[self.top:self.top + body]), default=0)
+            step = -8 if direction == "left" else 8
+            self.left = min(max(0, self.left + step), max(0, longest - room + room // 2))
+        self.browsing = True
+
+    def scroll_limit(self, body):
+        return max(0, len(self.lines) - body + body // 2)
+
     def mouse_event(self, action, x, y):
+        if action in WHEEL:
+            self.scroll(action)
+            return
         height, columns = self.screen.getmaxyx()
         inside = columns >= 16 and 1 <= y <= height - 3
         start = action in ("press", "click")
@@ -426,6 +473,7 @@ class Editor:
         if start:
             self.anchor = (self.row, self.col) if self.mouse_down else None
         self.message = ""
+        self.browsing = self.mouse_down
 
     def mark_index_stale(self):
         self.index_stale = True
@@ -433,6 +481,12 @@ class Editor:
 
     def invalidate_syntax(self, row):
         del self.syntax[row:]
+        for index in range(row, len(self.bracket_rows)):
+            for column, _ in self.bracket_rows[index][0]:
+                partner = self.bracket_pairs.pop((index, column), None)
+                if partner is not None:
+                    self.bracket_pairs.pop(partner, None)
+        del self.bracket_rows[row:]
         self.mark_index_stale()
 
     def index_small_buffer(self):
@@ -470,6 +524,62 @@ class Editor:
             return False
         return True
 
+    def ensure_syntax(self, index):
+        while len(self.syntax) <= index:
+            state = self.syntax[-1][1] if self.syntax else None
+            self.syntax.append(lex(self.lines[len(self.syntax)], state))
+
+    def build_brackets(self, last_row):
+        if last_row < 0:
+            return
+        self.ensure_syntax(last_row)
+        stack = self.bracket_rows[-1][1] if self.bracket_rows else None
+        for row in range(len(self.bracket_rows), last_row + 1):
+            marks = []
+            line = self.lines[row]
+            ignored = iter((start, end) for start, end, kind in self.syntax[row][0]
+                           if kind in {"comment", "string"})
+            start, end = next(ignored, (len(line), len(line)))
+            for token in BRACKETS.finditer(line):
+                column = token.start()
+                while column >= end:
+                    start, end = next(ignored, (len(line), len(line)))
+                if start <= column < end:
+                    continue
+                char = token[0]
+                depth = stack[2] + 1 if stack else 0
+                if char in BRACKET_CLOSE:
+                    if not stack or stack[0] != BRACKET_CLOSE[char]:
+                        continue
+                    _, position, depth, stack = stack
+                    self.bracket_pairs[position] = (row, column)
+                    self.bracket_pairs[row, column] = position
+                else:
+                    stack = (char, (row, column), depth, stack)
+                marks.append((column, depth))
+            self.bracket_rows.append((marks, stack))
+
+    def paint_brackets(self, y, gutter, room, line, row, pair):
+        marks = self.bracket_rows[row][0]
+        ascii_line = line.isascii() and line.isprintable()
+        column = previous = 0
+        start = bisect_left(marks, self.left, key=lambda mark: mark[0]) if ascii_line else 0
+        for index in range(start, len(marks)):
+            offset, depth = marks[index]
+            if ascii_line:
+                column = offset
+            else:
+                for char in line[previous:offset]:
+                    column += width(cells(char, column))
+                previous = offset
+            if column >= self.left + room:
+                break
+            if column >= self.left:
+                attr = self.styles.get(BRACKET_COLORS[depth % len(BRACKET_COLORS)], 0)
+                if (row, offset) in pair:
+                    attr |= curses.A_REVERSE
+                self.screen.addstr(y, gutter + column - self.left, line[offset], attr)
+
     def draw(self):
         screen = self.screen
         screen.erase()
@@ -482,14 +592,13 @@ class Editor:
         body = height - 3
         gutter = self.gutter_width()
         room = span - gutter
-        prefix = self.lines[self.row][:self.col]
-        cursor = len(prefix)
-        if not prefix.isascii() or not prefix.isprintable():
-            cursor = 0
-            for char in prefix:
-                cursor += width(cells(char, cursor))
-        self.top = max(0, min(self.row, max(self.top, self.row - body + 1)))
-        self.left = max(0, min(cursor, max(self.left, cursor - room + 1)))
+        cursor = visual_column(self.lines[self.row][:self.col])
+        self.top = min(self.top, self.scroll_limit(body))
+        if not self.browsing:
+            margin = min(5, (body - 1) // 2)
+            self.top = min(max(self.top, self.row - body + margin + 1), max(0, self.row - margin))
+            self.top = min(self.top, self.scroll_limit(body))
+            self.left = max(0, min(cursor, max(self.left, cursor - room + 1)))
         self.remember_buffer()
         current = f" [{self.path.name}{'*' if self.dirty else ''}]"
         others = [f"{state['path'].name}{'*' if state['dirty'] else ''}"
@@ -499,12 +608,22 @@ class Editor:
         if self.preferences["highlight"] and self.path.suffix in CODE_FILES:
             self.index_small_buffer()
             names = self.symbol_index.styles
+        pair = ()
+        if names is not None:
+            self.build_brackets(min(len(self.lines) - 1, self.top + body - 1))
+            for candidate in ((self.row, self.col), (self.row, self.col - 1)):
+                partner = self.bracket_pairs.get(candidate)
+                if partner is not None:
+                    pair = (candidate, partner)
+                    break
         selection = self.selection()
         for y, line in enumerate(self.lines[self.top:self.top + body], 1):
             if gutter:
                 screen.addstr(y, 0, f"{self.top + y:>{gutter - 2}}  ", curses.A_DIM)
             index = self.top + y - 1
             self.paint_line(y, gutter, room, line, index, names)
+            if names is not None:
+                self.paint_brackets(y, gutter, room, line, index, pair)
             if selection:
                 self.paint_selection(y, gutter, room, line, index, selection)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
@@ -514,8 +633,16 @@ class Editor:
             hints = " ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  F6 Settings  F4 New"
         screen.addstr(height - 1, 0, fit(hints, 0, span))
         y, x = self.row - self.top + 1, gutter + cursor - self.left
-        self.draw_matches(y, x, body, span)
-        screen.move(y, x)
+        visible = 1 <= y <= body and gutter <= x < span
+        if visible != self.cursor_visible:
+            try:
+                curses.curs_set(int(visible))
+            except curses.error:
+                pass
+            self.cursor_visible = visible
+        if visible:
+            self.draw_matches(y, x, body, span)
+            screen.move(y, x)
         screen.refresh()
 
     def draw_matches(self, y, x, body, span):
@@ -537,9 +664,7 @@ class Editor:
             self.screen.addstr(first + offset, left, line + " " * (size - width(line)), attr)
 
     def paint_line(self, y, gutter, room, line, index, names):
-        while len(self.syntax) <= index:
-            state = self.syntax[-1][1] if self.syntax else None
-            self.syntax.append(lex(self.lines[len(self.syntax)], state))
+        self.ensure_syntax(index)
         spans = self.syntax[index][0]
         if names is not None:
             if self.paint_index is not self.symbol_index:
@@ -895,6 +1020,11 @@ class Editor:
             fields = sequence[1:-1].split(";")
             if len(fields) == 3 and all(field.isdecimal() for field in fields):
                 button, x, y = map(int, fields)
+                if button & 64 and not button & 128:
+                    direction = button & 3
+                    if direction < 2 and button & 4:
+                        direction += 2
+                    return "mouse", WHEEL[direction], x - 1, y - 1
                 if not button & (64 | 3):
                     action = "release" if sequence.endswith("m") else "drag" if button & 32 else "press"
                     return "mouse", action, x - 1, y - 1
@@ -1001,6 +1131,7 @@ class Editor:
         return COMMAND_KEYS.get(following, following)
 
     def edit(self, key):
+        self.browsing = False
         if key in (curses.KEY_BACKSPACE, "\x7f", "\b", curses.KEY_DC):
             if self.delete_selection():
                 return
@@ -1067,6 +1198,7 @@ class Editor:
         self.message = ""
 
     def move(self, key):
+        self.browsing = False
         length = len(self.lines[self.row])
         if key == curses.KEY_LEFT:
             if self.col:
@@ -1145,6 +1277,7 @@ class Editor:
                     continue
                 self.matches = []
             if key == ("paste",):
+                self.browsing = False
                 pasted = self.read_paste()
                 self.insert_paste(pasted)
             elif key == curses.KEY_MOUSE:
@@ -1170,6 +1303,7 @@ class Editor:
             elif key == "\x03":
                 self.copy_text()
             elif key == "\x01":
+                self.browsing = False
                 self.anchor = (0, 0)
                 self.row = len(self.lines) - 1
                 self.col = len(self.lines[self.row])

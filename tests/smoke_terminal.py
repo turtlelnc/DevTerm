@@ -318,6 +318,21 @@ def main():
             assert source.read_text().endswith("if(intb)")
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
+    with tempfile.TemporaryDirectory() as directory:
+        source = Path(directory) / "scroll.txt"
+        source.write_text("\n".join(f"line {n:02d}" for n in range(40)), encoding="utf-8")
+        with pexpect.spawn(command[0], [*command[1:], str(source)],
+                           env=env, encoding="utf-8", timeout=12) as app:
+            app.expect_exact("Opened")
+            app.send("\x1b[<65;6;7M")
+            app.send("\x1b[<0;5;2M")
+            app.send("\x1b[<0;5;2m")
+            app.send("X")
+            app.sendcontrol("s")
+            app.expect_exact("Saved")
+            assert source.read_text().splitlines()[3] == "Xline 03"
+            app.sendcontrol("q")
+            app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")
 
 

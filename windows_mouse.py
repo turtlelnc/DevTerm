@@ -51,6 +51,15 @@ class WindowsMouse:
         if not self.read(self.handle, record, 1, count):
             raise ctypes.WinError(ctypes.get_last_error())
         event = self.record.mouse
+        if event.flags in (4, 8):
+            negative = bool(event.buttons & 0x80000000)
+            if event.flags == 8:
+                direction = "left" if negative else "right"
+            elif event.modifiers & 16:
+                direction = "right" if negative else "left"
+            else:
+                direction = "down" if negative else "up"
+            return "mouse", direction, event.x, event.y
         if event.flags in (0, 1, 2):  # button, motion, double-click
             pressed = bool(event.buttons & 1)
             was_down = self.down
