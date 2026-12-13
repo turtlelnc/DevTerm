@@ -69,6 +69,7 @@ SIDEBAR_MINIMUM = 30
 SIDEBAR_SHARE = 0.4
 READING_TREE = 28
 BURST_TIMEOUT = 6
+BURST_REPLAY = 8
 BURST_TYPING = 200
 # Ctrl+Shift+<letter> reaches DevTerm as a kitty or modifyOtherKeys sequence.
 # The words below open the same screens as the palette commands and the flags.
@@ -2141,20 +2142,28 @@ class Editor:
                 self.anchor = None
             else:
                 burst = self.read_burst(key) if isinstance(key, str) and key.isprintable() else key
-                typed = isinstance(burst, str) and len(burst) > 1
-                if typed and len(burst) > BURST_TYPING:
-                    # A long paste arrives in one edit; typing keeps pair and
-                    # indent rules, which only apply to one character at a time.
-                    self.browsing = False
-                    self.insert_text(burst)
-                elif typed:
+                length = len(burst) if isinstance(burst, str) else 1
+                if 1 < length <= BURST_REPLAY:
+                    # A short run is typing: replay it key by key so pairing,
+                    # indent and completion see exactly the old sequence.
                     self.browsing = False
                     for character in burst:
+                        if self.matches:
+                            self.matches = []
                         self.edit(character)
-                else:
-                    self.edit(key)
+                        if (self.preferences["completion"]
+                                and (character.isalnum() or character in "_#<\"/")):
+                            self.complete_identifier()
+                            refresh_completion = True
+                        self.draw()
+                    continue
+                if length > BURST_REPLAY:
+                    # A long run is a paste: one edit, one repaint.
+                    self.browsing = False
+                    self.insert_text(burst)
+                    continue
+                self.edit(key)
                 if (self.preferences["completion"] and isinstance(key, str)
-                        and (not typed or len(burst) <= BURST_TYPING)
                         and (key.isalnum() or key in "_#<\"/")):
                     self.complete_identifier()
                     refresh_completion = True
