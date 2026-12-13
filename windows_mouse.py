@@ -59,13 +59,14 @@ class WindowsMouse:
                 direction = "right" if negative else "left"
             else:
                 direction = "down" if negative else "up"
-            return "mouse", direction, event.x, event.y
+            return "mouse", direction, event.x, event.y, event.modifiers
         if event.flags in (0, 1, 2):  # button, motion, double-click
             pressed = bool(event.buttons & 1)
             was_down = self.down
             self.down = pressed
             if pressed:
-                return "mouse", "drag" if was_down else "press", event.x, event.y
+                action = "double" if event.flags == 2 else "drag" if was_down else "press"
+                return "mouse", action, event.x, event.y, event.modifiers
             if was_down:
-                return "mouse", "release", event.x, event.y
+                return "mouse", "release", event.x, event.y, event.modifiers
         return ("ignored-key",)

@@ -1,0 +1,26 @@
+{
+  "name": "@turtlelnc/devterm",
+  "version": "0.12.0",
+  "description": "A full-screen terminal editor for single-file C and C++ programs, written in Node.js.",
+  "type": "module",
+  "bin": {
+    "devterm": "./bin/devterm.js"
+  },
+  "files": [
+    "bin/",
+    "src-node/",
+    "README-node.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node bin/devterm.js",
+    "test": "node --test src-node/test",
+    "selftest": "node bin/devterm.js --selftest"
+  },
+  "keywords": ["editor", "terminal", "curses", "c", "c++"],
+  "license": "MIT",
+  "os": ["win32", "darwin", "linux"]
+}

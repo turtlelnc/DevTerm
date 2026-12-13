@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """A small full-screen terminal editor for single-file C and C++ programs."""
 import argparse
-import base64
 from bisect import bisect_left, bisect_right
 from concurrent.futures import Future
 import curses
@@ -26,6 +25,11 @@ from completion import EMPTY_INDEX, SymbolIndex, candidates, imported_symbols
 from highlight import lex
 from file_dialogs import desktop_dialog
 from preferences import OPTIONS, load_preferences, save_preferences
+from agent_panel import MISSING, AgentSession, resolve_codex, text_width, transcript_rows
+from clipboard import osc52, read_clipboard, write_clipboard
+import commands as palette_commands
+import scrollbar
+from reading_model import list_entries, preview_rows
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
 CLOSERS = set(PAIRS.values())
@@ -56,7 +60,22 @@ COMMAND_KEYS = {
 BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale", "index_revision", "browsing", "bracket_rows", "bracket_pairs")
 NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
+VERSION = "0.12.0"
+BUILD = "261213"
 PASTE_END = "\x1b[201~"
+PALETTE_ROWS = 10
+PALETTE_WIDTH = 64
+SIDEBAR_MINIMUM = 30
+SIDEBAR_SHARE = 0.4
+READING_TREE = 28
+BURST_TIMEOUT = 6
+# Ctrl+Shift+<letter> reaches DevTerm as a kitty or modifyOtherKeys sequence.
+# The words below open the same screens as the palette commands and the flags.
+COMMAND_WORDS = {"reading", "chat", "agent", "palette"}
+COMMAND_CHORDS = {
+    "p": "palette", "c": "sidebar", "a": "agent", "s": "save", "o": "open",
+    "b": "build", "r": "run", "v": "clipboard", "f": "find", "n": "new",
+}
 
 
 def cells(character, column):
@@ -129,6 +148,16 @@ class Editor:
         self.completion_history = {}
         self.extended_keys = False
         self.waiting_for_keys = False
+        self.mode = "editor"
+        self.palette = None
+        self.sidebar_open = False
+        self.sidebar_focus = False
+        self.sidebar_input = ""
+        self.agent = None
+        self.reading = None
+        self.rail_drag = None
+        self.burst_limit = 4_000_000
+        self.sidebar_scroll = 0
         if path is None:
             self.new_file()
         else:
@@ -148,6 +177,15 @@ class Editor:
                 curses.init_pair(number, color, curses.COLOR_BLACK)
                 weight = curses.A_BOLD if style in {"type", "function", "macro", "namespace"} else 0
                 self.styles[style] = curses.color_pair(number) | weight
+        self.ui = {}
+        if curses.has_colors():
+            for number, (name, color) in enumerate({
+                "structure": curses.COLOR_CYAN, "success": curses.COLOR_GREEN,
+                "failure": curses.COLOR_RED, "accent": curses.COLOR_YELLOW,
+                "link": curses.COLOR_BLUE,
+            }.items(), len(self.styles) + 1):
+                curses.init_pair(number, color, curses.COLOR_BLACK)
+                self.ui[name] = curses.color_pair(number)
         curses.raw()
         if hasattr(curses, "set_escdelay"):
             curses.set_escdelay(35)
@@ -378,6 +416,8 @@ class Editor:
         active = enabled and self.preferences["mouse"]
         self.mouse_down = False
         mask = curses.BUTTON1_PRESSED | curses.BUTTON1_RELEASED | curses.BUTTON1_CLICKED
+        mask |= getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0)
+        mask |= getattr(curses, "BUTTON1_TRIPLE_CLICKED", 0)
         mask |= getattr(curses, "REPORT_MOUSE_POSITION", 0)
         for number in range(4, 8):
             mask |= getattr(curses, f"BUTTON{number}_PRESSED", 0)
@@ -417,6 +457,10 @@ class Editor:
                 action = WHEEL[wheel]
             elif state & curses.BUTTON1_RELEASED:
                 action = "release"
+            elif state & getattr(curses, "BUTTON1_TRIPLE_CLICKED", 0):
+                action = "triple"
+            elif state & getattr(curses, "BUTTON1_DOUBLE_CLICKED", 0):
+                action = "double"
             elif state & curses.BUTTON1_CLICKED:
                 action = "click"
             elif state & curses.BUTTON1_PRESSED:
@@ -425,16 +469,17 @@ class Editor:
                 action = "drag"
             else:
                 continue
-            yield action, x, y
+            yield action, x, y, state
 
     def scroll(self, direction):
         height, columns = self.screen.getmaxyx()
-        body = max(1, height - 3)
+        body = max(1, self.body_rows(height))
         if direction in ("up", "down"):
             step = -1 if direction == "up" else 1
             self.top = min(max(0, self.top + step), self.scroll_limit(body))
         else:
-            room = max(1, columns - 1 - self.gutter_width())
+            editor, _, _ = self.panes(columns)
+            room = max(1, editor - 1 - self.gutter_width())
             longest = max((visual_column(line) for line in self.lines[self.top:self.top + body]), default=0)
             step = -8 if direction == "left" else 8
             self.left = min(max(0, self.left + step), max(0, longest - room + room // 2))
@@ -443,37 +488,128 @@ class Editor:
     def scroll_limit(self, body):
         return max(0, len(self.lines) - body + body // 2)
 
-    def mouse_event(self, action, x, y):
+    def column_at(self, target):
+        """Return the character index at one visual column of the cursor row."""
+        column = 0
+        for index, char in enumerate(self.lines[self.row]):
+            end = column + width(cells(char, column))
+            if end > target:
+                return index
+            column = end
+        return len(self.lines[self.row])
+
+    def select_word(self):
+        """Select the identifier under the cursor, or the character there."""
+        line = self.lines[self.row]
+        start = min(self.col, len(line))
+        while start and (line[start - 1].isalnum() or line[start - 1] == "_"):
+            start -= 1
+        end = self.col
+        while end < len(line) and (line[end].isalnum() or line[end] == "_"):
+            end += 1
+        if start == end:
+            end = min(len(line), start + 1)
+        self.anchor = (self.row, start)
+        self.col = end
+        self.browsing = True
+
+    def select_line(self):
+        self.anchor = (self.row, 0)
+        self.col = len(self.lines[self.row])
+        self.browsing = True
+
+    def rail_event(self, axis, pointer, track, viewport, total, offset):
+        """Handle one press or drag on a scrollbar; returns the new offset."""
+        span = scrollbar.thumb(total, viewport, offset, track)
+        where = scrollbar.hit(pointer, span)
+        if where == "thumb":
+            self.rail_drag = (axis, scrollbar.grab_offset(pointer, total, viewport, offset, track))
+            return offset
+        self.rail_drag = None
+        return scrollbar.page_offset(offset, viewport, total, -1 if where == "before" else 1)
+
+    def mouse_event(self, action, x, y, state=0):
         if action in WHEEL:
+            height, columns = self.screen.getmaxyx()
+            editor, sidebar_left, sidebar_size = self.panes(columns)
+            if sidebar_size and x >= sidebar_left:
+                step = 3 if action == "up" else -3
+                self.sidebar_scroll = max(0, self.sidebar_scroll + step)
+                return
             self.scroll(action)
             return
         height, columns = self.screen.getmaxyx()
+        editor, sidebar_left, sidebar_size = self.panes(columns)
+        span = editor - 1
+        body = self.body_rows(height)
+        gutter = self.gutter_width()
+        room = max(1, span - gutter)
+        if columns < 16 or height < 6 or body < 1:
+            return
+        pressed = action in ("press", "click", "double", "triple")
+        if sidebar_size and x >= sidebar_left and pressed:
+            self.sidebar_focus = True
+            return
+        viewport = max(1, body - self.sticky_count)
+        if 1 <= y <= body and x == span:
+            if pressed:
+                self.top = self.rail_event("v", y - 1, body, viewport, len(self.lines), self.top)
+                self.browsing = True
+            elif action == "drag" and self.rail_drag and self.rail_drag[0] == "v":
+                self.top = scrollbar.drag_offset(self.rail_drag[1], y - 1, len(self.lines),
+                                                 viewport, body)
+                self.browsing = True
+            elif action == "release":
+                self.rail_drag = None
+            return
+        if y == height - 3 and gutter <= x < gutter + room:
+            longest = max((visual_column(line) for line in self.lines), default=0)
+            pointer = x - gutter
+            if pressed:
+                self.left = self.rail_event("h", pointer, room, room, longest, self.left)
+                self.browsing = True
+            elif action == "drag" and self.rail_drag and self.rail_drag[0] == "h":
+                self.left = scrollbar.drag_offset(self.rail_drag[1], pointer, longest, room, room)
+                self.browsing = True
+            elif action == "release":
+                self.rail_drag = None
+            return
         first_text_row = self.sticky_count + 1
-        inside = columns >= 16 and first_text_row <= y <= height - 3
-        start = action in ("press", "click")
+        inside = first_text_row <= y <= height - 4
+        start = pressed
         if start:
             self.mouse_down = action == "press" and inside
             if not inside:
                 return
+        elif action == "release":
+            self.mouse_down = False
+            self.rail_drag = None
+            if not self.browsing:
+                return
         elif not self.mouse_down:
             return
-        if action == "release":
-            self.mouse_down = False
-        if columns < 16 or height < 5:
-            return
-        y = min(height - 3, max(first_text_row, y))
+        if action == "drag":
+            if y > height - 4:
+                self.top = min(self.top + 1, self.scroll_limit(body))
+            elif y < first_text_row:
+                self.top = max(0, self.top - 1)
+        y = min(height - 4, max(first_text_row, y))
         self.row = min(self.top + y - first_text_row, len(self.lines) - 1)
-        target = max(0, x - self.gutter_width() + self.left)
-        self.col = 0
-        column = 0
-        for char in self.lines[self.row]:
-            next_column = column + width(cells(char, column))
-            if next_column > target:
-                break
-            self.col += 1
-            column = next_column
+        self.col = self.column_at(max(0, x - gutter + self.left))
         if start:
-            self.anchor = (self.row, self.col) if self.mouse_down else None
+            if action == "double":
+                self.select_word()
+                self.message = ""
+                return
+            if action == "triple":
+                self.select_line()
+                self.message = ""
+                return
+            extending = bool(state & (getattr(curses, "BUTTON_SHIFT", 0) | 16))
+            if extending and self.anchor is not None:
+                pass
+            else:
+                self.anchor = (self.row, self.col) if self.mouse_down else None
         self.message = ""
         self.browsing = self.mouse_down
 
@@ -600,19 +736,59 @@ class Editor:
             scopes[-1] = outermost
         return list(reversed(scopes))
 
+    def panes(self, columns):
+        """Return (editor_columns, sidebar_left, sidebar_width) for the current layout."""
+        if not self.sidebar_open or columns < SIDEBAR_MINIMUM + 44:
+            return columns, None, 0
+        size = min(max(SIDEBAR_MINIMUM, round(columns * SIDEBAR_SHARE)), columns - 44)
+        return columns - size, columns - size, size
+
+    def body_rows(self, height):
+        """Rows available for text: everything above the rail, status and hint bars."""
+        return height - 4
+
+    def cursor_column(self):
+        return visual_column(self.lines[self.row][:self.col])
+
+    def paint(self, name, weight=0):
+        """Return the attribute for one interface colour with optional emphasis."""
+        return self.ui.get(name, 0) | weight
+
+    def paint_scrollbars(self, body, span, gutter, room):
+        """Draw both rails: dim tracks, one reverse thumb on whichever axis scrolls."""
+        if body < 1 or span < gutter + 2 or room < 1:
+            return
+        viewport = max(1, body - self.sticky_count)
+        vertical = scrollbar.thumb(len(self.lines), viewport, self.top, body)
+        for offset in range(body):
+            inside = vertical is not None and vertical[0] <= offset < vertical[0] + vertical[1]
+            attribute = curses.A_REVERSE | curses.A_BOLD if inside else curses.A_DIM
+            self.screen.addstr(offset + 1, span, scrollbar.cell(inside), attribute)
+        longest = max((visual_column(line) for line in self.lines), default=0)
+        horizontal = scrollbar.thumb(longest, room, self.left, room)
+        row = self.screen.getmaxyx()[0] - 3
+        for offset in range(room):
+            inside = horizontal is not None and horizontal[0] <= offset < horizontal[0] + horizontal[1]
+            attribute = curses.A_REVERSE | curses.A_BOLD if inside else curses.A_DIM
+            self.screen.addstr(row, gutter + offset, scrollbar.cell(inside, vertical=False), attribute)
+
     def draw(self):
         screen = self.screen
         screen.erase()
         height, columns = screen.getmaxyx()
-        span = columns - 1
+        editor, sidebar_left, sidebar_size = self.panes(columns)
+        span = editor - 1
         if height < 5 or span < 15:
             screen.addstr(0, 0, "Resize terminal"[:max(0, span)])
             screen.refresh()
             return
-        body = height - 3
+        if self.mode == "reading":
+            self.draw_reading(height, columns)
+            return
+        body = self.body_rows(height)
         gutter = self.gutter_width()
-        room = span - gutter
-        cursor = visual_column(self.lines[self.row][:self.col])
+        room = max(1, span - gutter)
+        cursor = self.cursor_column()
         self.top = min(self.top, self.scroll_limit(body))
         if not self.browsing:
             margin = min(5, (body - 1) // 2)
@@ -662,12 +838,19 @@ class Editor:
                 self.paint_brackets(y, gutter, room, line, index, pair)
             if selection:
                 self.paint_selection(y, gutter, room, line, index, selection)
+        self.paint_scrollbars(body, span, gutter, room)
         self.bar(height - 2, f" {self.row + 1}:{self.col + 1}  {self.message}", span)
-        if self.extended_keys and sys.platform == "darwin":
-            hints = " ⌘O Open  ⌘S Save  ⌘B Build  ⌘R Run  ⌘F Find  ^N/^P Tabs  ⌘, Settings  ⌘N New"
+        if self.sidebar_focus:
+            hints = " Enter Send  Esc Editor  ^C Stop"
+        elif self.extended_keys and sys.platform == "darwin":
+            hints = " ⌘O Open  ⌘S Save  ⌘B Build  ⌘R Run  ^V Paste  ⌘F Find  F7 Commands"
         else:
-            hints = " ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  F6 Settings  F4 New"
+            hints = " ^O Open  ^S Save  ^B Build  ^R Run  ^V Paste  F7 Commands  F8 Complete"
         screen.addstr(height - 1, 0, fit(hints, 0, span))
+        if sidebar_size:
+            self.draw_sidebar(height, body, sidebar_left, sidebar_size)
+        if self.palette is not None:
+            self.draw_palette(height, span)
         y, x = self.row - self.top + self.sticky_count + 1, gutter + cursor - self.left
         visible = self.sticky_count + 1 <= y <= body and gutter <= x < span
         if visible != self.cursor_visible:
@@ -680,6 +863,561 @@ class Editor:
             self.draw_matches(y, x, body, span)
             screen.move(y, x)
         screen.refresh()
+
+    def draw_sidebar(self, height, body, left, size):
+        """Paint the agent pane: header, transcript tail and composer."""
+        if size < 12 or height < 7:
+            return
+        working = bool(self.agent and self.agent.working)
+        state = "working" if working else "ready"
+        gap = max(1, size - text_width("Agent") - text_width(state) - 3)
+        line = " Agent" + " " * gap + state + " "
+        attribute = curses.A_REVERSE | curses.A_BOLD if self.sidebar_focus else curses.A_DIM
+        self.screen.addstr(0, left, fit(line, 0, size), attribute)
+        log = self.agent.messages if self.agent and self.agent.messages else [
+            ("note", "Ask Codex for a change. Enter sends, Escape returns to the editor.")]
+        visible = max(1, body - 1)
+        painted = transcript_rows(log, max(8, size - 2), 2000)
+        end = min(len(painted), max(visible, len(painted) - self.sidebar_scroll))
+        start = max(0, end - visible)
+        for offset, (text, style) in enumerate(painted[start:end]):
+            self.paint_agent_row(1 + offset, left + 1, size - 2, text, style)
+        row = height - 2
+        prompt = "› " + self.sidebar_input
+        visible = fit(prompt, max(0, text_width(prompt) - size + 1), size - 1)
+        attribute = curses.A_REVERSE if self.sidebar_focus else curses.A_DIM
+        self.screen.addstr(row, left, visible + " " * max(0, size - 1 - text_width(visible)), attribute)
+
+    def paint_agent_row(self, y, left, size, text, style):
+        if style == "you":
+            attribute = curses.A_BOLD
+        elif style == "dim":
+            attribute = curses.A_DIM
+        elif style == "error":
+            attribute = self.paint("failure")
+        else:
+            attribute = 0
+        visible = fit(text, 0, size)
+        self.screen.addstr(y, left, visible + " " * max(0, size - text_width(visible)), attribute)
+
+    def draw_palette(self, height, span):
+        """Paint the command palette: one input row, then the matching commands."""
+        state = self.palette
+        if not state or height < 8 or span < 24:
+            return
+        size = min(span - 2, PALETTE_WIDTH)
+        field = fit("› " + state["query"], 0, size)
+        self.screen.addstr(1, 1, field + " " * max(0, size - text_width(field)), curses.A_REVERSE)
+        window = min(PALETTE_ROWS, max(1, height - 6))
+        first, commands = palette_commands.visible_rows(state["matches"], state["selected"], window)
+        for offset, command in enumerate(commands):
+            keys = command.keys
+            label = fit(command.title, 0, max(1, size - text_width(keys) - 2))
+            text = " " + label + " " * max(0, size - text_width(label) - text_width(keys) - 2) + keys + " "
+            attribute = curses.A_REVERSE if first + offset == state["selected"] else 0
+            self.screen.addstr(2 + offset, 1, fit(text, 0, size), attribute)
+        if not commands:
+            self.screen.addstr(2, 1, fit(" No command matches that. Esc closes.", 0, size), curses.A_DIM)
+
+    def draw_reading(self, height, columns):
+        """Paint reading mode: file tree on the left, preview on the right."""
+        state = self.reading
+        body = self.body_rows(height)
+        tree = min(READING_TREE, max(12, columns // 3))
+        preview_left = tree + 2
+        preview = max(8, columns - 1 - preview_left)
+        focus = state["focus"]
+        top, entries = self.reading_tree_rows(body)
+        for offset, entry in enumerate(entries):
+            y = 1 + offset
+            label = "  " * entry.depth + entry.name + ("/" if entry.is_dir else "")
+            attribute = self.paint("structure", curses.A_BOLD) if entry.is_dir else 0
+            if top + offset == state["cursor"]:
+                attribute = curses.A_REVERSE | curses.A_BOLD
+            text = fit(label, 0, tree - 1)
+            self.screen.addstr(y, 0, text + " " * max(0, tree - 1 - text_width(text)), attribute)
+        divider = curses.A_REVERSE | curses.A_BOLD if focus == "tree" else curses.A_DIM
+        for y in range(1, body + 1):
+            self.screen.addstr(y, tree, scrollbar.VERTICAL_TRACK, divider)
+        rows, mode, truncated = self.reading_preview_rows(max(8, preview - 1))
+        visible = max(1, body)
+        scroll = min(state["scroll"], max(0, len(rows) - visible))
+        state["scroll"] = scroll
+        for offset in range(visible):
+            index = scroll + offset
+            if index >= len(rows):
+                break
+            self.paint_reading_row(1 + offset, preview_left, preview, rows[index])
+        rail = scrollbar.thumb(len(rows), visible, scroll, body)
+        for offset in range(body):
+            inside = rail is not None and rail[0] <= offset < rail[0] + rail[1]
+            attribute = curses.A_REVERSE | curses.A_BOLD if inside else curses.A_DIM
+            self.screen.addstr(offset + 1, columns - 1, scrollbar.cell(inside), attribute)
+        if self.cursor_visible:
+            try:
+                curses.curs_set(0)
+            except curses.error:
+                pass
+            self.cursor_visible = False
+        name = state["path"].name if state["path"] else "No file"
+        note = f" {name}  {mode}" + ("  truncated" if truncated else "")
+        if self.message:
+            note += f"  {self.message}"
+        self.bar(height - 2, note, columns - 1)
+        hints = " ↑↓ Files  Enter Open  ← Up  Ctrl+O Open path  Tab Focus  Esc Editor"
+        self.screen.addstr(height - 1, 0, fit(hints, 0, columns - 1))
+        self.screen.refresh()
+
+    def reading_tree_rows(self, body):
+        state = self.reading
+        entries = state["entries"]
+        cursor = min(max(0, state["cursor"]), max(0, len(entries) - 1))
+        top = min(max(0, state["tree_top"]), max(0, cursor - body + 1))
+        state["tree_top"] = max(0, min(top, cursor))
+        return state["tree_top"], entries[state["tree_top"]:state["tree_top"] + body]
+
+    def reading_preview_rows(self, width):
+        state = self.reading
+        path = state["path"]
+        key = (str(path) if path else "", width)
+        if state["cache"] == key:
+            return state["rows"], state["mode"], state["truncated"]
+        if path is None:
+            rows, mode, truncated = ["Open a file with Enter or Ctrl+O."], "empty", False
+        else:
+            try:
+                rows, mode, truncated = preview_rows(path, width)
+            except OSError as error:
+                rows, mode, truncated = [f"Error: {error}"], "empty", False
+        state["rows"], state["mode"] = list(rows), mode
+        state["truncated"], state["cache"] = truncated, key
+        return state["rows"], mode, truncated
+
+    @staticmethod
+    def reading_spans(row):
+        if isinstance(row, str):
+            return [(row, None)]
+        return [(str(text), style) for text, style in row]
+
+    def reading_attribute(self, style):
+        if style in ("h1", "h2"):
+            return self.paint("structure", curses.A_BOLD)
+        if style in ("h3", "bold"):
+            return curses.A_BOLD
+        if style == "italic":
+            return getattr(curses, "A_ITALIC", curses.A_DIM)
+        if style == "code":
+            return self.paint("accent")
+        if style == "link":
+            return self.paint("link", curses.A_UNDERLINE)
+        if style in ("quote", "rule", "bullet", "table", "fence", "fence-lang"):
+            return curses.A_DIM
+        if style == "error":
+            return self.paint("failure")
+        if style == "dim":
+            return curses.A_DIM
+        return 0
+
+    def paint_reading_row(self, y, left, size, row):
+        column = 0
+        for text, style in self.reading_spans(row):
+            if column >= size:
+                break
+            visible = fit(text, 0, size - column)
+            if visible:
+                self.screen.addstr(y, left + column, visible, self.reading_attribute(style))
+                column += text_width(visible)
+
+    def palette_entries(self):
+        """Build the palette catalog; actions are bound to this editor."""
+        return [
+            palette_commands.Command("new", "New file", "F4", self.new_file, 0),
+            palette_commands.Command("open", "Open file…", "^O", self.choose_file, 1),
+            palette_commands.Command("open path", "Open a path…", "F2", self.open_prompt, 2),
+            palette_commands.Command("save", "Save", "^S", self.save, 3),
+            palette_commands.Command("save as", "Save as…", "", self.save_as, 4),
+            palette_commands.Command("build", "Build", "^B", self.build_file, 5),
+            palette_commands.Command("run", "Run", "^R", self.run_file, 6),
+            palette_commands.Command("settings", "Settings", "F6", self.settings, 7),
+            palette_commands.Command("find", "Find in file", "^F", self.find_again, 8),
+            palette_commands.Command("reading", "Reading mode", "", self.enter_reading, 9),
+            palette_commands.Command("chat", "Agent sidebar", "", self.toggle_sidebar, 10),
+            palette_commands.Command("agent", "Agent window (codex.cpp)", "", self.agent_window, 11),
+            palette_commands.Command("next tab", "Next tab", "^N", self.next_tab, 12),
+            palette_commands.Command("previous tab", "Previous tab", "^P", self.previous_tab, 13),
+            palette_commands.Command("close tab", "Close tab", "", self.close_buffer, 14),
+            palette_commands.Command("copy", "Copy", "^C", self.copy_text, 15),
+            palette_commands.Command("paste", "Paste", "^V", self.paste_clipboard, 16),
+            palette_commands.Command("select all", "Select all", "^A", self.select_all, 17),
+            palette_commands.Command("quit", "Quit", "^Q", self.quit, 18),
+        ]
+
+    def open_palette(self):
+        self.palette = {"query": "", "matches": self.palette_entries(), "selected": 0}
+
+    def palette_key(self, key):
+        """Route one key into the open palette and run the chosen command."""
+        state = self.palette
+        if key in ("\x1b", "\x03", ("palette",)):
+            self.palette = None
+            return
+        if key in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+            step = {curses.KEY_UP: -1, curses.KEY_DOWN: 1,
+                    curses.KEY_PPAGE: -PALETTE_ROWS, curses.KEY_NPAGE: PALETTE_ROWS}[key]
+            if state["matches"]:
+                state["selected"] = (state["selected"] + step) % len(state["matches"])
+            return
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            if state["matches"]:
+                command = state["matches"][min(state["selected"], len(state["matches"]) - 1)]
+                self.palette = None
+                command.action()
+            return
+        if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            state["query"] = state["query"][:-1]
+        elif isinstance(key, str) and key.isprintable():
+            state["query"] += key
+        else:
+            return
+        state["matches"] = palette_commands.rank(state["query"], self.palette_entries())
+        state["selected"] = 0
+
+    def select_all(self):
+        self.browsing = False
+        self.anchor = (0, 0)
+        self.row = len(self.lines) - 1
+        self.col = len(self.lines[self.row])
+
+    def save_as(self):
+        target = self.choose_save_path()
+        if target is not None:
+            self.path = Path(target).expanduser()
+            self.buffer_key = self.path.resolve()
+            self.save()
+
+    def build_file(self):
+        self.compile(execute=False)
+
+    def run_file(self):
+        self.compile(execute=True)
+
+    def find_again(self):
+        self.find()
+
+    def next_tab(self):
+        self.cycle_buffer(1)
+
+    def previous_tab(self):
+        self.cycle_buffer(-1)
+
+    def quit(self):
+        if self.quit_editor():
+            raise SystemExit(0)
+
+    def close_buffer(self):
+        """Close the current tab, keeping every other tab's cursor and edits."""
+        key = self.buffer_key
+        if self.buffers.get(key, {}).get("dirty"):
+            self.activate(key)
+            if not self.confirm_leave():
+                return
+        remaining = [other for other in self.buffers if other != key]
+        if not remaining:
+            self.buffers.pop(key, None)
+            self.new_file()
+            self.message = "Closed tab"
+            return
+        self.activate(remaining[0])
+        self.buffers.pop(key, None)
+        self.message = "Closed tab"
+
+    def enter_reading(self, path=None):
+        """Open reading mode: a file tree on the left, a preview on the right."""
+        root = Path.cwd()
+        current = getattr(self, "path", None)
+        if current is not None and current.parent.is_dir():
+            root = current.parent
+        target = Path(path).expanduser().resolve() if path is not None else None
+        if target is None and current is not None and current.exists():
+            target = current
+        if target is not None and target.parent.is_dir():
+            root = target.parent
+        self.reading = {"root": root, "expanded": {root}, "entries": [], "cursor": 0,
+                        "tree_top": 0, "scroll": 0, "path": target, "rows": [],
+                        "mode": "empty", "truncated": False, "cache": None, "focus": "tree"}
+        self.mode = "reading"
+        self.sidebar_focus = False
+        self.refresh_reading()
+        self.message = "Ctrl+O opens any file, Escape returns to the editor"
+
+    def leave_reading(self):
+        self.mode = "editor"
+        self.reading = None
+
+    def refresh_reading(self):
+        state = self.reading
+        state["entries"] = list_entries(state["root"], state["expanded"])
+        state["cursor"] = min(state["cursor"], max(0, len(state["entries"]) - 1))
+
+    def reading_step(self, step):
+        state = self.reading
+        if state["entries"]:
+            state["cursor"] = min(max(0, state["cursor"] + step), len(state["entries"]) - 1)
+
+    def reading_activate(self):
+        state = self.reading
+        if not state["entries"]:
+            return
+        entry = state["entries"][min(state["cursor"], len(state["entries"]) - 1)]
+        if entry.is_dir:
+            self.reading_toggle()
+        else:
+            self.reading_open(entry.path)
+
+    def reading_toggle(self):
+        state = self.reading
+        if not state["entries"]:
+            return
+        entry = state["entries"][state["cursor"]]
+        if not entry.is_dir:
+            self.reading_open(entry.path)
+            return
+        if entry.path in state["expanded"]:
+            state["expanded"].discard(entry.path)
+        else:
+            state["expanded"].add(entry.path)
+        self.refresh_reading()
+
+    def reading_open(self, path):
+        state = self.reading
+        path = Path(path).expanduser().resolve()
+        state["path"] = path
+        state["scroll"] = 0
+        state["cache"] = None
+        folder = path.parent
+        while True:
+            if folder == state["root"]:
+                state["expanded"].add(folder)
+                break
+            if state["root"] in folder.parents:
+                state["expanded"].add(folder)
+            if folder.parent == folder:
+                break
+            folder = folder.parent
+        self.refresh_reading()
+        for index, entry in enumerate(state["entries"]):
+            if entry.path == path:
+                state["cursor"] = index
+                break
+        self.message = f"Previewing {path.name}"
+
+    def reading_collapse(self):
+        state = self.reading
+        if not state["entries"]:
+            return
+        entry = state["entries"][state["cursor"]]
+        if entry.is_dir and entry.path in state["expanded"]:
+            state["expanded"].discard(entry.path)
+            self.refresh_reading()
+            return
+        for index, candidate in enumerate(state["entries"]):
+            if candidate.path == entry.path.parent:
+                state["cursor"] = index
+                return
+
+    def reading_key(self, key):
+        """Route one key inside reading mode."""
+        state = self.reading
+        page = self.body_rows(self.screen.getmaxyx()[0])
+        if key == "\x1b":
+            self.leave_reading()
+            return
+        if key == "\t":
+            state["focus"] = "preview" if state["focus"] == "tree" else "tree"
+            return
+        if key == "\x0f":
+            value = self.prompt("Open file: ")
+            if value:
+                path = Path(value).expanduser()
+                if not path.is_absolute():
+                    path = state["root"] / path
+                if path.is_file():
+                    self.reading_open(path)
+                else:
+                    self.message = f"No file at {path}"
+            return
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            if state["focus"] == "tree":
+                self.reading_activate()
+            return
+        if state["focus"] == "tree":
+            if key == curses.KEY_UP:
+                self.reading_step(-1)
+            elif key == curses.KEY_DOWN:
+                self.reading_step(1)
+            elif key == curses.KEY_PPAGE:
+                self.reading_step(-page)
+            elif key == curses.KEY_NPAGE:
+                self.reading_step(page)
+            elif key == curses.KEY_RIGHT:
+                self.reading_activate()
+            elif key == curses.KEY_LEFT:
+                self.reading_collapse()
+            return
+        if key == curses.KEY_UP:
+            state["scroll"] = max(0, state["scroll"] - 1)
+        elif key == curses.KEY_DOWN:
+            state["scroll"] = min(state["scroll"] + 1, max(0, len(state["rows"]) - 1))
+        elif key == curses.KEY_PPAGE:
+            state["scroll"] = max(0, state["scroll"] - page)
+        elif key == curses.KEY_NPAGE:
+            state["scroll"] = min(state["scroll"] + page, max(0, len(state["rows"]) - 1))
+        elif key == curses.KEY_HOME:
+            state["scroll"] = 0
+        elif key == curses.KEY_END:
+            state["scroll"] = max(0, len(state["rows"]) - 1)
+
+    def toggle_sidebar(self):
+        """Show or hide the agent pane, focusing its composer when it opens."""
+        if self.agent is None:
+            self.agent = AgentSession()
+        self.sidebar_open = not self.sidebar_open
+        self.sidebar_focus = self.sidebar_open
+        if self.sidebar_open and not self.agent.messages:
+            self.agent.add("note", f"Working in {Path.cwd()}")
+        self.message = "Agent sidebar open" if self.sidebar_open else ""
+
+    def focus_sidebar(self):
+        if self.agent is None:
+            self.agent = AgentSession()
+        self.sidebar_open = True
+        self.sidebar_focus = True
+        if not self.agent.messages:
+            self.agent.add("note", f"Working in {Path.cwd()}")
+
+    def sidebar_send(self):
+        text = self.sidebar_input.strip()
+        if not text:
+            return
+        self.sidebar_input = ""
+        self.agent.add("you", text)
+        root = self.path.parent if self.path.parent.is_dir() else Path.cwd()
+        self.poll_agent()
+        if not self.agent.start(text, root):
+            return
+        self.message = "Codex is working. Escape cancels."
+
+    def poll_agent(self):
+        """Move agent output into the transcript, reporting whether anything arrived."""
+        return self.agent is not None and self.agent.poll()
+
+    def sidebar_key(self, key):
+        """Route one key into the agent pane."""
+        agent = self.agent
+        if key == "\x1b":
+            self.sidebar_focus = False
+            return
+        if key == "\x03":
+            if agent is not None and agent.working:
+                agent.cancel()
+            return
+        if key in ("\n", "\r", curses.KEY_ENTER):
+            self.sidebar_send()
+            return
+        if key == ("paste",):
+            self.sidebar_input += "".join(char for char in self.read_paste()
+                                          if char.isprintable() or char == " ")
+            return
+        if key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
+            self.sidebar_input = self.sidebar_input[:-1]
+        elif isinstance(key, str) and key.isprintable():
+            self.sidebar_input += key
+
+    def agent_root(self):
+        return self.path.parent if self.path.parent.is_dir() else Path.cwd()
+
+    def agent_window(self):
+        """Hand the terminal to the codex.cpp agent, then repaint the editor."""
+        binary = resolve_codex()
+        if binary is None:
+            self.message = MISSING
+            return
+        root = self.agent_root()
+        curses.def_prog_mode()
+        self.mouse_mode(False)
+        self.keyboard_mode(False)
+        self.paste_mode(False)
+        curses.endwin()
+        try:
+            print(f"codex.cpp is rooted at {root}. Leave it to return to the editor.")
+            subprocess.call([binary, "--root", str(root)])
+        except OSError as error:
+            print(f"Could not start codex.cpp: {error}")
+        finally:
+            try:
+                input("Press Enter to return to the editor...")
+            except (EOFError, KeyboardInterrupt):
+                pass
+            curses.reset_prog_mode()
+            self.screen.clearok(True)
+            self.mouse_mode(True)
+            self.paste_mode(True)
+            self.keyboard_mode(True)
+            self.draw()
+
+    def paste_clipboard(self):
+        """Paste the system clipboard as a single edit."""
+        text = read_clipboard()
+        if text is None:
+            self.message = "Clipboard unavailable. Use the terminal's own paste shortcut."
+            return
+        if not self.insert_text(text):
+            return
+        rows = text.count("\n") + 1
+        self.message = f"Pasted {rows} line{'s' if rows != 1 else ''}"
+
+    def insert_text(self, text):
+        """Insert a block of text as one edit, preserving newlines and tabs."""
+        source = text.replace("\r\n", "\n").replace("\r", "\n")
+        source = "".join(char for char in source if char.isprintable() or char in "\t\n")
+        if not source:
+            return False
+        self.delete_selection()
+        line = self.lines[self.row]
+        tail = line[self.col:]
+        parts = source.split("\n")
+        parts[0] = line[:self.col] + parts[0]
+        parts[-1] += tail
+        self.lines[self.row:self.row + 1] = parts
+        self.invalidate_syntax(self.row)
+        self.row += len(parts) - 1
+        self.col = len(parts[-1]) - len(tail)
+        self.dirty = True
+        self.message = ""
+        return True
+
+    def read_burst(self, first):
+        """Collect the rest of a paste burst so it lands as one edit."""
+        parts = [first]
+        length = len(first)
+        while length < self.burst_limit:
+            try:
+                key = self.read_terminal_key(BURST_TIMEOUT)
+            except curses.error:
+                break
+            if not isinstance(key, str) or not (key.isprintable() or key == "\t"):
+                self.unread(key)
+                break
+            parts.append(key)
+            length += len(key)
+        return "".join(parts)
+
+    @staticmethod
+    def unread(key):
+        try:
+            curses.unget_wch(key) if isinstance(key, str) else curses.ungetch(key)
+        except (curses.error, TypeError):
+            pass
 
     def draw_matches(self, y, x, body, span):
         if not self.matches:
@@ -779,20 +1517,12 @@ class Editor:
             value = self.lines[self.row]
             if self.row + 1 < len(self.lines):
                 value += "\n"
-        try:
-            if sys.platform == "darwin":
-                subprocess.run(["/usr/bin/pbcopy"], input=value.encode("utf-8"), check=True, timeout=3)
-            elif os.name == "nt":
-                subprocess.run(["clip.exe"], input=value.encode("utf-16"), check=True, timeout=3)
-            else:
-                clipboard = base64.b64encode(value.encode("utf-8")).decode("ascii")
-                print(f"\x1b]52;c;{clipboard}\x07", end="", flush=True)
-        except (OSError, subprocess.SubprocessError) as error:
-            self.message = f"Copy failed: {error}"
+        label = "Selection" if selection else "Line"
+        if write_clipboard(value):
+            self.message = f"{label} copied"
         else:
-            label = "Selection" if selection else "Line"
-            destination = "copied" if sys.platform == "darwin" or os.name == "nt" else "sent to terminal clipboard"
-            self.message = f"{label} {destination}"
+            print(osc52(value), end="", flush=True)
+            self.message = f"{label} sent to the terminal clipboard"
 
     def delete_selection(self):
         selection = self.selection()
@@ -975,23 +1705,7 @@ class Editor:
                     return "".join(characters[:-len(PASTE_END)])
 
     def insert_paste(self, text):
-        source = text.replace("\r\n", "\n").replace("\r", "\n")
-        source = "".join(char for char in source if char.isprintable() or char in "\t\n")
-        if not source:
-            return
-        self.delete_selection()
-        parts = source.split("\n")
-        inserted_rows = len(parts) - 1
-        column = len(parts[-1]) if inserted_rows else self.col + len(source)
-        line = self.lines[self.row]
-        parts[0] = line[:self.col] + parts[0]
-        parts[-1] += line[self.col:]
-        self.lines[self.row:self.row + 1] = parts
-        self.invalidate_syntax(self.row)
-        self.row += inserted_rows
-        self.col = column
-        self.dirty = True
-        self.message = ""
+        self.insert_text(text)
 
     def code_context(self, line, column):
         previous_state = self.syntax[self.row - 1][1] if self.row else None
@@ -1065,6 +1779,12 @@ class Editor:
                     action = "release" if sequence.endswith("m") else "drag" if button & 32 else "press"
                     return "mouse", action, x - 1, y - 1
             return ("ignored-key",)
+        if sequence.startswith("27;") and sequence.endswith("~"):
+            fields = sequence[3:-1].split(";")
+            if len(fields) == 2 and all(field.isdigit() for field in fields):
+                modifier, code = (int(field) for field in fields)
+                return self.chord(code, (modifier - 1) & 63)
+            return ("ignored-key",)
         if sequence == "200~":
             return ("paste",)
         if ";" in sequence and sequence[-1:] in "CDHF":
@@ -1090,6 +1810,8 @@ class Editor:
             return "\x1b"
         value = int(code)
         flags = (int(modifier or "1") - 1) & 63
+        if flags & 4:
+            return self.chord(value, flags)
         if value in NAVIGATION_CODES:
             return self.decode_csi(f"1;{flags + 1}{NAVIGATION_CODES[value]}") if flags else CSI_KEYS[NAVIGATION_CODES[value]]
         if flags in (8, 32) and value <= 0x10FFFF:
@@ -1099,6 +1821,14 @@ class Editor:
         if flags in (0, 1) and 0 <= value <= 0x10FFFF:
             return chr(value)
         return ("ignored-key",)
+
+    @staticmethod
+    def chord(value, flags):
+        """Map Ctrl+Shift+<letter> to the command DevTerm gives it."""
+        if not flags & 1 or not 0 <= value <= 0x10FFFF:
+            return ("ignored-key",)
+        action = COMMAND_CHORDS.get(chr(value).lower())
+        return (action,) if action else ("ignored-key",)
 
     def read_key(self, timeout_ms=-1):
         while True:
@@ -1275,6 +2005,8 @@ class Editor:
             self.mouse_mode(False)
             self.keyboard_mode(False)
             self.paste_mode(False)
+            if self.agent is not None:
+                self.agent.close()
 
     def read_commands(self):
         motion = {curses.KEY_LEFT, curses.KEY_RIGHT, curses.KEY_UP, curses.KEY_DOWN,
@@ -1289,9 +2021,22 @@ class Editor:
                 if self.collect_index() and refresh_completion:
                     self.complete_identifier()
                 self.draw()
+            if self.sidebar_open and self.poll_agent():
+                self.draw()
+            if self.palette is not None:
+                self.palette_key(self.read_key())
+                continue
+            if self.mode == "reading":
+                self.reading_key(self.read_key())
+                continue
+            if self.sidebar_focus:
+                working = self.agent is not None and self.agent.working
+                self.sidebar_key(self.read_key(120 if working else -1))
+                continue
             pending = self.index_stale and self.path.suffix in CODE_FILES and (
                 self.preferences["highlight"] or self.preferences["completion"] or refresh_completion
             )
+            waiting = self.sidebar_open and self.agent is not None and self.agent.working
             if pending or self.index_job:
                 try:
                     key = self.read_key(30 if self.index_job else 120)
@@ -1299,6 +2044,11 @@ class Editor:
                     if pending and self.index_job is None:
                         self.begin_index()
                     redraw = False
+                    continue
+            elif waiting:
+                try:
+                    key = self.read_key(120)
+                except curses.error:
                     continue
             else:
                 key = self.read_key()
@@ -1321,6 +2071,27 @@ class Editor:
                     self.mouse_event(*event)
             elif isinstance(key, tuple) and key[0] == "mouse":
                 self.mouse_event(*key[1:])
+            elif key in (("palette",), curses.KEY_F7):
+                self.open_palette()
+            elif key == ("sidebar",):
+                self.toggle_sidebar()
+            elif key == ("agent",):
+                self.agent_window()
+            elif key in (("clipboard",), "\x16"):
+                self.browsing = False
+                self.paste_clipboard()
+            elif key == ("save",):
+                self.save()
+            elif key == ("open",):
+                self.choose_file()
+            elif key == ("build",):
+                self.compile(execute=False)
+            elif key == ("run",):
+                self.compile(execute=True)
+            elif key == ("find",):
+                self.find()
+            elif key == ("new",):
+                self.new_file()
             elif key == "\x11":
                 if self.quit_editor():
                     return
@@ -1367,6 +2138,12 @@ class Editor:
             elif key == "\x1b":
                 self.anchor = None
             else:
+                if isinstance(key, str) and key.isprintable():
+                    burst = self.read_burst(key)
+                    if len(burst) > 1:
+                        self.browsing = False
+                        self.insert_text(burst)
+                        continue
                 self.edit(key)
                 if (self.preferences["completion"] and isinstance(key, str)
                         and (key.isalnum() or key in "_#<\"/")):
@@ -1374,18 +2151,75 @@ class Editor:
                     refresh_completion = True
 
 
+def open_reading(screen, path):
+    editor = Editor(screen, path)
+    editor.enter_reading()
+    editor.loop()
+
+
+def open_chat(screen, path):
+    editor = Editor(screen, path)
+    editor.focus_sidebar()
+    editor.loop()
+
+
+def open_editor(screen, path):
+    editor = Editor(screen, path)
+    editor.open_palette()
+    editor.loop()
+
+
+def agent_window(path):
+    binary = resolve_codex()
+    if binary is None:
+        print(f"devterm: {MISSING}", file=sys.stderr)
+        return 1
+    root = path.parent if path is not None and path.parent.is_dir() else Path.cwd()
+    return subprocess.call([binary, "--root", str(root)])
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Bare commands: devterm reading [path], devterm chat [file], "
+               "devterm agent, devterm palette.",
+    )
     parser.add_argument("file", type=Path, nargs="?")
+    parser.add_argument("--version", action="version", version=f"DevTerm v{VERSION}(build {BUILD})")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--build", action="store_true", help="build without opening the editor")
     actions.add_argument("--run", action="store_true", help="build and run without opening the editor")
+    actions.add_argument("--agent", action="store_true", help="open the codex.cpp agent window")
+    parser.add_argument("--chat", action="store_true", help="open the editor with the agent sidebar")
+    parser.add_argument("--reading", nargs="?", const="", default=None, metavar="PATH",
+                        help="open reading mode, optionally on a file or folder")
     options = parser.parse_args()
+    palette = False
+    word = str(options.file) if options.file is not None else ""
+    if word in COMMAND_WORDS and not options.file.exists():
+        options.file = None
+        if word == "reading":
+            options.reading = ""
+        elif word == "chat":
+            options.chat = True
+        elif word == "agent":
+            options.agent = True
+        else:
+            palette = True
     try:
         if options.run:
             return run(options.file or Path("main.cpp"))
         if options.build:
             build(options.file or Path("main.cpp"))
+        elif options.agent:
+            return agent_window(options.file)
+        elif options.reading is not None:
+            target = Path(options.reading) if options.reading else options.file
+            curses.wrapper(lambda screen: open_reading(screen, target))
+        elif options.chat:
+            curses.wrapper(lambda screen: open_chat(screen, options.file))
+        elif palette:
+            curses.wrapper(lambda screen: open_editor(screen, options.file))
         else:
             curses.wrapper(lambda screen: Editor(screen, options.file).loop())
         return 0
