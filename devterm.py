@@ -70,7 +70,7 @@ SIDEBAR_SHARE = 0.4
 READING_TREE = 28
 BURST_TIMEOUT = 6
 BURST_REPLAY = 8
-BURST_TYPING = 200
+BURST_BULK = 4096
 # Ctrl+Shift+<letter> reaches DevTerm as a kitty or modifyOtherKeys sequence.
 # The words below open the same screens as the palette commands and the flags.
 COMMAND_WORDS = {"reading", "chat", "agent", "palette"}
@@ -2160,10 +2160,18 @@ class Editor:
                             refresh_completion = True
                         self.draw()
                     continue
-                if length > BURST_REPLAY:
-                    # A long run is a paste: one edit, one repaint.
+                if length > BURST_BULK:
+                    # A huge run is a paste: one edit, one repaint.
                     self.browsing = False
                     self.insert_text(burst)
+                    continue
+                if length > BURST_REPLAY:
+                    # A long run still gets pairing, indent and tab rules,
+                    # but one repaint instead of one per character.
+                    self.browsing = False
+                    for character in burst:
+                        self.edit(character)
+                    self.draw()
                     continue
                 self.edit(key)
                 if (self.preferences["completion"] and isinstance(key, str)

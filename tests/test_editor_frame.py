@@ -264,6 +264,20 @@ class FrameTest(unittest.TestCase):
         self.assertEqual(editor.lines[0], "a()")
         self.assertEqual(editor.col, 2)
 
+    def test_a_long_burst_still_pairs_a_declaration(self):
+        editor = self.editor("decl.cpp", "")
+        editor.preferences = {**editor.preferences, "completion": False}
+        self.screen.feed(list("struct Widget {") + ["\x11", "n", "\r"])
+        editor.read_commands()
+        self.assertEqual(editor.lines, ["struct Widget {};"])
+
+    def test_a_huge_paste_is_one_block(self):
+        editor = self.editor("bulk.cpp", "")
+        text = "x" * (5 * 1024)
+        self.screen.feed(list(text) + ["\x11", "n", "\r"])
+        editor.read_commands()
+        self.assertEqual(len(editor.lines[0]), len(text))
+
     def test_typing_a_burst_still_smart_indents(self):
         editor = self.editor("block.cpp", "")
         editor.preferences = {**editor.preferences, "completion": False}
