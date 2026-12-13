@@ -70,6 +70,11 @@ def zig_archive(cache, target, parser):
 def codex_asset(cache, target):
     """Download the codex.cpp agent for target and return its path, or None."""
     name = "codex-cpp.exe" if target.endswith("windows") else "codex-cpp"
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        print(f"Could not create {cache}: {error}", flush=True)
+        return None
     binary = cache / name
     if binary.is_file() and binary.stat().st_size:
         return binary
