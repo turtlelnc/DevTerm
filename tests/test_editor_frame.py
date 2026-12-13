@@ -21,6 +21,7 @@ class Screen:
         self.attrs = [[0] * columns for _ in range(height)]
         self.cursor = (0, 0)
         self.timeout_ms = -1
+        self.queue = []
 
     def erase(self):
         for row in range(self.height):
@@ -62,7 +63,14 @@ class Screen:
     def timeout(self, value):
         self.timeout_ms = value
 
+    def feed(self, keys):
+        self.queue.extend(keys)
+
     def get_wch(self):
+        if curses.pushback:
+            return curses.pushback.pop(0)
+        if self.queue:
+            return self.queue.pop(0)
         raise curses.error("no input is queued")
 
 
@@ -235,6 +243,21 @@ class FrameTest(unittest.TestCase):
                                ("r", "run"), ("f", "find"), ("n", "new"),
                                ("v", "clipboard")):
             self.assertEqual(editor.chord(ord(letter), 5), (action,))
+
+    def test_typing_a_burst_still_pairs_brackets(self):
+        editor = self.editor("pairs.cpp", "")
+        editor.preferences = {**editor.preferences, "completion": False}
+        self.screen.feed(list("a(") + ["\x11", "n", "\r"])
+        editor.read_commands()
+        self.assertEqual(editor.lines[0], "a()")
+        self.assertEqual(editor.col, 2)
+
+    def test_typing_a_burst_still_smart_indents(self):
+        editor = self.editor("block.cpp", "")
+        editor.preferences = {**editor.preferences, "completion": False}
+        self.screen.feed(list("if(x){") + ["\r"] + list("ab;") + ["\x11", "n", "\r"])
+        editor.read_commands()
+        self.assertEqual(editor.lines, ["if(x){", "    ab;", "}"])
 
     def test_tiny_windows_do_not_crash(self):
         for height, columns in ((5, 16), (6, 24), (8, 30)):

@@ -123,12 +123,15 @@ def endwin():
     pass
 
 
+pushback = []
+
+
 def unget_wch(character):
-    pass
+    pushback.insert(0, character)
 
 
 def ungetch(key):
-    pass
+    pushback.insert(0, key)
 
 
 def keypad(flag):
