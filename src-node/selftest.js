@@ -149,9 +149,13 @@ function exercise() {
   check("sgr encodes bold cyan", sgr("bold cyan") === "\x1b[1;36m");
 
   // Agent argv.
-  const argv = buildArgv({ binary: "/usr/bin/codex-cpp", root: "/tmp/project", prompt: "explain main" });
-  checkEqual("agent argv", argv.join(" "), "--ui plain --root /tmp/project explain main");
-  check("agent argv length", argv.length === 5);
+  const argv = buildArgv({
+    binary: "/usr/bin/codex-cpp", root: "/tmp/project", prompt: "explain main", journal: "/tmp/journal",
+  });
+  checkEqual("agent argv", argv.join(" "),
+    "--ui plain --root /tmp/project --session-dir /tmp/journal explain main");
+  check("agent argv length", argv.length === 7);
+  check("agent argv keeps the prompt last", argv[argv.length - 1] === "explain main");
   check("missing binary text", MISSING_BINARY === "codex-cpp was not found. Set DEVTERM_CODEX or install it, then run chat again.");
   checkEqual("missing binary resolves to null", resolveCodex({ env: {}, execPath: "C:/nowhere/node.exe" }), null);
 

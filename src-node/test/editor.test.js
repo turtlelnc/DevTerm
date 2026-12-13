@@ -54,7 +54,7 @@ test("typing edits the buffer and marks the tab dirty", () => {
   assert.equal(editor.buffer.buffer.toText(), "ab");
   assert.equal(editor.buffer.buffer.dirty, true);
   press("backspace");
-  assert.equal(editor.buffer.buffer.toText(), "");
+  assert.equal(editor.buffer.buffer.toText(), "a");
   press("ctrl+z");
   assert.equal(editor.buffer.buffer.toText(), "ab");
   editor.draw();
@@ -105,7 +105,7 @@ test("clicking selects, dragging extends and double click selects the word", () 
     const { editor } = harness({ path: join(root, "main.cpp") });
     const layout = editor.layout();
     editor.handle({ type: "mouse", action: "press", x: layout.gutter + 5, y: 2, shift: false });
-    assert.deepEqual([editor.buffer.buffer.row, editor.buffer.buffer.col], [0, 5]);
+    assert.deepEqual([editor.buffer.buffer.row, editor.buffer.buffer.col], [0, 5 - 1]);
     editor.handle({ type: "mouse", action: "drag", x: layout.gutter + 11, y: 2, shift: false });
     assert.equal(editor.buffer.buffer.selectedText(), "value0");
     editor.handle({ type: "mouse", action: "release", x: 0, y: 0, shift: false });

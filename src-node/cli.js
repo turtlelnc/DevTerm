@@ -2,15 +2,18 @@
 import { existsSync } from "node:fs";
 import { BUILD_ID, VERSION, VERSION_LINE } from "./version.js";
 
-const USAGE = "usage: devterm [file] [--build FILE] [--run FILE] [--reading PATH] [--selftest] [--no-mouse] [--no-colour]";
+const USAGE = "usage: devterm [file] [reading [path]] [chat [file]] [agent] [palette] [--build FILE] [--run FILE] [--reading PATH] [--selftest] [--no-mouse] [--no-colour]";
+
+/** Bare words that open a screen, matching the Python edition. */
+export const COMMANDS = new Set(["reading", "chat", "agent", "palette"]);
 
 export { USAGE, VERSION, BUILD_ID };
 
 /** Parse argv; throws an Error with exitCode 2 on an unknown flag. */
 export function parseArgs(argv) {
   const options = {
-    file: null, action: null, reading: null, selftest: false, help: false, version: false,
-    mouse: true, colour: true,
+    file: null, action: null, reading: null, command: null, selftest: false, help: false,
+    version: false, mouse: true, colour: true,
   };
   const rest = [];
   for (let index = 0; index < argv.length; index += 1) {
@@ -38,6 +41,12 @@ export function parseArgs(argv) {
       rest.push(arg);
     }
   }
+  if (rest.length && COMMANDS.has(rest[0]) && !existsSync(rest[0])) {
+    options.command = rest.shift();
+    if (options.command === "reading") options.reading = rest[0] ?? ".";
+    else options.file = rest[0] ?? null;
+    rest.length = 0;
+  }
   if (!options.file && rest.length) options.file = rest[0];
   if (options.action && !options.file) options.file = "main.cpp";
   return options;
@@ -56,6 +65,10 @@ export function helpText() {
     "usage: devterm [file] [options]",
     "",
     "  devterm main.cpp            Edit a file in the full-screen editor",
+    "  devterm reading [path]      Read a file or folder: tree plus preview",
+    "  devterm chat [file]         Edit with the agent sidebar open",
+    "  devterm agent               Hand the terminal to codex.cpp",
+    "  devterm palette             Edit with the command palette open",
     "  --build FILE                Compile FILE (or devterm.json) and exit",
     "  --run FILE                  Compile and run FILE, then exit",
     "  --reading PATH              Open PATH in reading mode",
@@ -111,6 +124,18 @@ export async function main(argv = process.argv.slice(2), io = { out: process.std
       return 1;
     }
   }
+  if (options.command === "agent") {
+    const { MISSING_BINARY, launchAgentTui, resolveCodex } = await import("./agent.js");
+    const binary = resolveCodex({ env: io.env });
+    if (!binary) {
+      io.err.write(`devterm: ${MISSING_BINARY}\n`);
+      return 1;
+    }
+    const { spawnSync } = await import("node:child_process");
+    const plan = launchAgentTui({ binary, root: process.cwd() });
+    const result = spawnSync(plan.binary, plan.argv, { stdio: "inherit", cwd: process.cwd() });
+    return result.status ?? 0;
+  }
   const { Editor } = await import("./editor.js");
   const { ReadingState } = await import("./reading.js");
   const path = options.file && existsSync(options.file) ? options.file : options.file;
@@ -120,6 +145,8 @@ export async function main(argv = process.argv.slice(2), io = { out: process.std
     editor.reading = new ReadingState(options.reading);
     editor.mode = "reading";
   }
+  if (options.command === "chat") editor.openSidebar();
+  if (options.command === "palette") editor.openPalette();
   return new Promise((done) => {
     editor.onFinish((code) => done(code));
     editor.start();

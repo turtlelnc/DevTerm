@@ -14,7 +14,7 @@ import { Palette } from "./palette.js";
 import { ReadingState, TREE_WIDTH } from "./reading.js";
 import { Screen } from "./screen.js";
 import { clampOffset, hitTest, offsetForThumbDrag, offsetForTrackClick, thumb } from "./scrollbar.js";
-import { drawSidebar, sidebarWidth } from "./sidebar.js";
+import { clampScroll, drawSidebar, sidebarWidth } from "./sidebar.js";
 import { applySetting, drawPalette, drawSettings, saveFlags, SETTINGS_ROWS, splitFlags } from "./overlays.js";
 import { lexLine } from "./syntax.js";
 

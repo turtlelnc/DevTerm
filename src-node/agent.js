@@ -1,8 +1,9 @@
 // Codex agent backend for the sidebar: resolve the binary, build its argv and
 // stream one turn of output into a transcript. No TTY, no PTY.
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
+import { preferencesPath } from "./config.js";
 
 export const MISSING_BINARY = "codex-cpp was not found. Set DEVTERM_CODEX or install it, then run chat again.";
 
@@ -30,9 +31,12 @@ export function resolveCodex({ env = process.env, execPath = process.execPath } 
   const override = env.DEVTERM_CODEX;
   if (override && isExecutableFile(override)) return override;
   const folder = execPath ? dirname(execPath) : "";
+  const bundled = folder ? join(folder, "agents") : "";
   for (const name of NAMES) {
-    const candidate = folder ? join(folder, name) : "";
-    if (isExecutableFile(candidate)) return candidate;
+    for (const place of [bundled, folder]) {
+      const candidate = place ? join(place, name) : "";
+      if (isExecutableFile(candidate)) return candidate;
+    }
   }
   for (const name of NAMES) {
     const candidate = searchPath(name, env);
@@ -41,15 +45,32 @@ export function resolveCodex({ env = process.env, execPath = process.execPath } 
   return null;
 }
 
+/** DevTerm's own journal folder, so agent runs never litter the project. */
+export function sessionDir({ env = process.env, platform = process.platform } = {}) {
+  const folder = join(dirname(preferencesPath(env, platform)), "agent");
+  try {
+    mkdirSync(folder, { recursive: true });
+    return folder;
+  } catch {
+    return null;
+  }
+}
+
+function journalArgs(folder) {
+  return folder ? ["--session-dir", String(folder)] : [];
+}
+
 /** The argv the sidebar and the full-screen TUI both use. */
-export function buildArgv({ binary, root, prompt } = {}) {
-  return ["--ui", "plain", "--root", String(root ?? ""), String(prompt ?? "")];
+export function buildArgv({ binary, root, prompt, journal = undefined } = {}) {
+  const folder = journal === undefined ? sessionDir() : journal;
+  return ["--ui", "plain", "--root", String(root ?? ""), ...journalArgs(folder), String(prompt ?? "")];
 }
 
 /** Data the editor needs to hand the terminal to the codex-cpp TUI. */
-export function launchAgentTui({ binary, root } = {}) {
+export function launchAgentTui({ binary, root, journal = undefined } = {}) {
   if (!binary) return null;
-  return { binary, root: String(root ?? ""), argv: ["--ui", "tui", "--root", String(root ?? "")] };
+  const folder = journal === undefined ? sessionDir() : journal;
+  return { binary, root: String(root ?? ""), argv: ["--ui", "tui", "--root", String(root ?? ""), ...journalArgs(folder)] };
 }
 
 let counter = 0;
