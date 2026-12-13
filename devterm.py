@@ -69,6 +69,7 @@ SIDEBAR_MINIMUM = 30
 SIDEBAR_SHARE = 0.4
 READING_TREE = 28
 BURST_TIMEOUT = 6
+BURST_TYPING = 200
 # Ctrl+Shift+<letter> reaches DevTerm as a kitty or modifyOtherKeys sequence.
 # The words below open the same screens as the palette commands and the flags.
 COMMAND_WORDS = {"reading", "chat", "agent", "palette"}
@@ -2138,14 +2139,21 @@ class Editor:
             elif key == "\x1b":
                 self.anchor = None
             else:
-                if isinstance(key, str) and key.isprintable():
-                    burst = self.read_burst(key)
-                    if len(burst) > 1:
-                        self.browsing = False
-                        self.insert_text(burst)
-                        continue
-                self.edit(key)
+                burst = self.read_burst(key) if isinstance(key, str) and key.isprintable() else key
+                typed = isinstance(burst, str) and len(burst) > 1
+                if typed and len(burst) > BURST_TYPING:
+                    # A long paste arrives in one edit; typing keeps pair and
+                    # indent rules, which only apply to one character at a time.
+                    self.browsing = False
+                    self.insert_text(burst)
+                elif typed:
+                    self.browsing = False
+                    for character in burst:
+                        self.edit(character)
+                else:
+                    self.edit(key)
                 if (self.preferences["completion"] and isinstance(key, str)
+                        and (not typed or len(burst) <= BURST_TYPING)
                         and (key.isalnum() or key in "_#<\"/")):
                     self.complete_identifier()
                     refresh_completion = True
