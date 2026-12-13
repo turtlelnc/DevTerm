@@ -330,7 +330,9 @@ def main():
             app.send("X")
             app.sendcontrol("s")
             app.expect_exact("Saved")
-            assert source.read_text().splitlines()[3] == "Xline 03"
+            # One wheel event scrolls one line, so the click lands on line 01.
+            actual = source.read_text().splitlines()
+            assert actual[1] == "Xline 01", actual[:6]
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
     print("Terminal shortcuts, editing, paste, settings, build, and run checks passed.")

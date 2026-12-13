@@ -3,3 +3,6 @@ __pycache__/
 .devterm/
 .release/
 dist/
+node_modules/
+.build/
+.codex_cpp/

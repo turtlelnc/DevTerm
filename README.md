@@ -2,6 +2,8 @@
 
 DevTerm 是一个在终端里编辑、编译和运行 C/C++ 的编辑器。它支持语法高亮、行号、自动缩进和多文件项目。Release 中每个平台各有一个可执行文件，内置 Zig 0.15.2 的 C/C++ 编译器与运行库。首次编译会将工具链解包到当前用户的缓存目录。
 
+v0.12.0 增加了命令面板、智能体侧边栏、阅读模式，以及一份用 Node.js 实现的同款版本。Release 的单文件里同时打包了 codex.cpp 智能体。
+
 ## 运行
 
 在 GitHub Releases 中选择 Linux x86-64、Linux ARM64、macOS Intel、macOS Apple Silicon 或 Windows x64 文件。安装包构建通过后，Release 会附上 `SHA256SUMS`。
@@ -25,11 +27,24 @@ python3 devterm.py --run devterm.json
 
 源码运行可使用系统 GNU GCC/G++，并用 DEVTERM_GCC 和 DEVTERM_GXX 指定路径。官方单文件发布包内置 Zig。
 
+Node.js 版可以直接在终端启动，不需要 Python、curses 或任何原生模块：
+
+```sh
+npm install -g @turtlelnc/devterm
+devterm main.cpp
+devterm reading .
+```
+
+源码在 src-node/，细节见 [src-node/README.md](src-node/README.md)。
+
+DevTerm 也接受把界面直接作为命令启动：`devterm reading [路径]`、`devterm chat [文件]`、`devterm agent`、`devterm palette`，分别对应阅读模式、智能体侧边栏、codex.cpp 窗口和命令面板。
+
 ## 快捷键
 
 | 操作 | macOS（配置终端映射后） | 通用键位 |
 | --- | --- | --- |
 | 编译 | ⌘B | Ctrl+B 或 F9 |
+| 命令面板 | | Ctrl+Shift+P 或 F7 |
 | 编译并运行 | ⌘R | Ctrl+R 或 F5 |
 | 保存 | ⌘S | Ctrl+S |
 | 编译设置 | ⌘, | F6 |
@@ -39,6 +54,8 @@ python3 devterm.py --run devterm.json
 | 手动输入路径或新建文件 | | F2 |
 | 全选当前文件 | ⌘A | Ctrl+A |
 | 复制选区或当前行 | ⌘C | Ctrl+C |
+| 粘贴剪贴板 | ⌘V | Ctrl+V |
+| 智能体侧边栏 | | Ctrl+Shift+C |
 | 搜索当前文件 | ⌘F | Ctrl+F |
 | 查找下一个匹配 | | F3 |
 | 下一个或上一个标签页 | | Ctrl+N / Ctrl+P |
@@ -79,6 +96,24 @@ DevTerm 会扫描当前文件所导入的头文件及其依赖，为识别到的
 
 在支持鼠标报告的终端里，滚轮每格上下移动一行，Shift 加滚轮向左右移动。Page Up / Page Down 跳转一页。文末允许再滚动约半屏，键盘移动光标时尽量保留上下文。单击代码即可移动光标，按住鼠标左键拖动可以选中文字，再按 Ctrl+C 复制。Windows 终端如果拦截了鼠标，请取消终端自己的选区后再拖动。按 ⌘, 或 F6，用方向键或鼠标修改行号、自动补全、括号配对、自动缩进、缩进宽度、Tab 转空格、语法颜色和鼠标点选。设置会自动保存，Esc 返回编辑区。
 
+## 滚动条与选区
+
+编辑区右侧是垂直滚动条，底部是水平滚动条。拖动滑块移动视口，点击轨道翻动一页，滚轮在轨道上同样有效；内容能完整显示时对应的滚动条自动隐藏。按住鼠标左键拖动会实时更新选区，指针越过文字区上下边界时会自动滚动；双击选中标识符，三击选中整行，Shift 加单击扩展选区。复制与粘贴走系统剪贴板，粘贴的整段文本一次插入，不会逐字符重排。
+
+## 命令面板
+
+按 Ctrl+Shift+P 或 F7 打开命令面板，输入命令名筛选：new、open、open path、save、save as、build、run、settings、find、reading、chat、agent、next tab、previous tab、close tab、copy、paste、select all、quit。每行右侧显示该命令原有的快捷键，回车执行，Esc 关闭。原来的快捷键全部保留，命令面板只是把它们列出来。
+
+## 智能体侧边栏
+
+按 Ctrl+Shift+C 或在命令面板执行 chat，编辑区右侧打开侧边栏：上方是对话记录，下方是输入行。回车把任务交给 codex.cpp，输出实时追加，编辑器在这期间仍可继续编辑；Esc 取消本轮，Ctrl+Shift+C 关闭侧边栏。在命令面板执行 agent 则会把终端整个交给 codex.cpp 的界面，退出后回到编辑器。
+
+codex.cpp 的查找顺序是：环境变量 `DEVTERM_CODEX`、发布包内置的副本、PATH 中的 `codex-cpp`。发布包内置副本由 `scripts/package.py` 下载并按 codex.cpp 发布页的 SHA-256 校验后一起打包。三者都找不到时，侧边栏会直接说明该设置哪个变量。模型登录与工作区权限由 codex.cpp 自己管理，DevTerm 只负责启动与显示。
+
+## 阅读模式
+
+在命令面板执行 reading，或用 `devterm reading [路径]` 启动。左侧是当前目录的文件树，回车展开或预览，← 收起，Tab 在文件树与预览之间切换焦点；右侧是预览：Markdown 渲染标题、列表、引用、表格、代码块与链接，代码和文本按行显示，超过 1 MiB 或二进制的文件给出说明。Ctrl+O 可以打开任意路径，Esc 回到编辑器。
+
 ## 多文件编辑与构建
 
 不带路径启动时会打开空白的未命名 C++ 标签页。按 ⌘N 或 F4 可以再开一个。首次保存时，macOS、Windows 和支持图形对话框的 Linux 桌面会打开存储对话框。
@@ -109,4 +144,4 @@ python3 scripts/package.py
 python3 tests/smoke_build.py ./dist/devterm-x86_64-linux
 ```
 
-打包要在目标平台原生运行。脚本校验官方 Zig 压缩包的 SHA-256 后再把它打进可执行文件。GitHub Actions 为五个目标打包并运行单文件与混合语言项目测试。推送 `v*` 标签后，只有五个目标全部通过才会创建 Release 并附上可执行文件和校验和。Zig 发行包的许可证和各运行库声明随工具链保留。
+打包要在目标平台原生运行。脚本校验官方 Zig 压缩包的 SHA-256 后再把它打进可执行文件。`scripts/package.py` 会把 codex.cpp 对应平台的副本一起打进单文件（用 `--codex never` 跳过嵌入）。GitHub Actions 为五个目标打包并运行单文件、混合语言项目、终端交互与新版界面测试，并在推送标签时运行 Node.js 版测试；仓库配置了 `NPM_TOKEN` 时同时发布 `@turtlelnc/devterm`。推送 `v*` 标签后，只有五个目标全部通过才会创建 Release 并附上可执行文件和校验和。Zig 发行包的许可证和各运行库声明随工具链保留。
