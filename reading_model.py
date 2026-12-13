@@ -60,8 +60,6 @@ def preview_mode(path):
     try:
         head.decode("utf-8")
     except UnicodeDecodeError:
-        if not head[-1] & 0x80:
-            return "binary"
         return "binary"
     return "code" if suffix in CODE else "text"
 

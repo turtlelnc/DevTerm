@@ -1117,7 +1117,7 @@ class Editor:
     def close_buffer(self):
         """Close the current tab, keeping every other tab's cursor and edits."""
         key = self.buffer_key
-        if self.buffers.get(key, {}).get("dirty"):
+        if self.dirty or self.buffers.get(key, {}).get("dirty"):
             self.activate(key)
             if not self.confirm_leave():
                 return
