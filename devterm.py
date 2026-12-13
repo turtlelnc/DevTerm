@@ -1406,7 +1406,8 @@ class Editor:
                 key = self.read_terminal_key(BURST_TIMEOUT)
             except curses.error:
                 break
-            if not isinstance(key, str) or not (key.isprintable() or key == "\t"):
+            if not isinstance(key, str) or not key.isprintable():
+                # Tab is a completion trigger, never text inside a burst.
                 self.unread(key)
                 break
             parts.append(key)

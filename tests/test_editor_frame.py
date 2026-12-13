@@ -84,6 +84,7 @@ class FrameTest(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)
+        curses.pushback.clear()
         self.screen = Screen()
 
     def editor(self, name="main.cpp", text="#include <cstdio>\nint main() {\n    return 0;\n}\n"):
@@ -244,6 +245,13 @@ class FrameTest(unittest.TestCase):
                                ("v", "clipboard")):
             self.assertEqual(editor.chord(ord(letter), 5), (action,))
 
+    def test_a_burst_stops_at_tab_and_puts_it_back(self):
+        editor = self.editor("burst.cpp", "")
+        self.screen.feed(["b", "\t", "c"])
+        self.assertEqual(editor.read_burst("a"), "ab")
+        self.assertEqual(curses.pushback, ["\t"])
+        self.assertEqual(self.screen.queue, ["c"])
+
     def test_typing_a_burst_still_pairs_brackets(self):
         editor = self.editor("pairs.cpp", "")
         editor.preferences = {**editor.preferences, "completion": False}
@@ -258,6 +266,15 @@ class FrameTest(unittest.TestCase):
         self.screen.feed(list("if(x){") + ["\r"] + list("ab;") + ["\x11", "n", "\r"])
         editor.read_commands()
         self.assertEqual(editor.lines, ["if(x){", "    ab;", "}"])
+
+    def test_typing_smoke_sequence_matches_the_packaged_test(self):
+        # The packaged Linux test types this exact run and compares the file.
+        path = Path(self.folder.name) / "pairs.cpp"
+        editor = devterm.Editor(self.screen, path)
+        self.screen.feed(list("if(x){") + ["\r"] + list("wchar_") + ["\t"]
+                         + list(" value;") + ["\x13", "\x11"])
+        editor.read_commands()
+        self.assertEqual(path.read_text(encoding="utf-8"), "if(x){\n    wchar_t value;\n}")
 
     def test_tiny_windows_do_not_crash(self):
         for height, columns in ((5, 16), (6, 24), (8, 30)):
