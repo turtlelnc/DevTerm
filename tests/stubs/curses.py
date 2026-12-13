@@ -41,6 +41,7 @@ KEY_SHOME = 391
 KEY_SLEFT = 393
 KEY_SRIGHT = 402
 KEY_MOUSE = 409
+KEY_BTAB = 353
 
 BUTTON1_RELEASED = 0x00000001
 BUTTON1_PRESSED = 0x00000002
@@ -107,8 +108,13 @@ def mouseinterval(milliseconds):
     return 0
 
 
+mouse_queue = []
+
+
 def getmouse():
-    raise error("no mouse events are queued")
+    if not mouse_queue:
+        raise error("no mouse events are queued")
+    return mouse_queue.pop(0)
 
 
 def def_prog_mode():

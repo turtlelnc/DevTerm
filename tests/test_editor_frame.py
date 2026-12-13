@@ -233,7 +233,11 @@ class FrameTest(unittest.TestCase):
         self.assertEqual(editor.decode_csi("99;6u"), ("sidebar",))
         self.assertEqual(editor.decode_csi("27;6;99~"), ("sidebar",))
         self.assertEqual(editor.decode_csi("27;6;112~"), ("palette",))
-        self.assertEqual(editor.decode_csi("99;5u"), ("ignored-key",))
+        self.assertEqual(editor.decode_csi("113;5u"), "\x11")
+        self.assertEqual(editor.decode_csi("99;5u"), "\x03")
+        self.assertEqual(editor.decode_csi("27;5;113~"), "\x1b")
+        self.assertEqual(editor.decode_csi("57350;10u"), curses.KEY_SHOME)
+        self.assertEqual(editor.decode_csi("57350;2u"), curses.KEY_LEFT)
         self.assertEqual(editor.decode_csi("112;2u"), "p")
         self.assertEqual(editor.decode_csi("A"), curses.KEY_UP)
 
@@ -275,6 +279,24 @@ class FrameTest(unittest.TestCase):
                          + list(" value;") + ["\x13", "\x11"])
         editor.read_commands()
         self.assertEqual(path.read_text(encoding="utf-8"), "if(x){\n    wchar_t value;\n}")
+
+    def test_settings_screen_accepts_mouse_presses(self):
+        import os
+        previous = os.environ.get("XDG_CONFIG_HOME")
+        os.environ["XDG_CONFIG_HOME"] = self.folder.name
+        try:
+            editor = self.editor("settings.cpp", "")
+            curses.mouse_queue.append((0, 5, 4, 0, curses.BUTTON1_PRESSED))
+            self.screen.feed([curses.KEY_MOUSE, "\x1b"])
+            editor.settings()
+            self.assertFalse(editor.preferences["completion"])
+            self.assertTrue((Path(self.folder.name) / "devterm" / "editor.json").exists())
+        finally:
+            curses.mouse_queue.clear()
+            if previous is None:
+                os.environ.pop("XDG_CONFIG_HOME", None)
+            else:
+                os.environ["XDG_CONFIG_HOME"] = previous
 
     def test_tiny_windows_do_not_crash(self):
         for height, columns in ((5, 16), (6, 24), (8, 30)):

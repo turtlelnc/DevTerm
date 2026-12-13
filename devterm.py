@@ -1616,8 +1616,9 @@ class Editor:
             events = list(self.mouse_events()) if key == curses.KEY_MOUSE else (
                 [key[1:]] if isinstance(key, tuple) and key[0] == "mouse" else []
             )
-            clicked = next((y for action, _, y in events
-                            if action in {"press", "click"} and 1 <= y <= min(count, len(names) - top)), None)
+            clicked = next((event[2] for event in events
+                            if event[0] in {"press", "click"}
+                            and 1 <= event[2] <= min(count, len(names) - top)), None)
             if clicked is not None:
                 selected = top + clicked - 1
             elif key not in ("\r", "\n", " ", curses.KEY_ENTER):
@@ -1786,8 +1787,10 @@ class Editor:
             fields = sequence[3:-1].split(";")
             if len(fields) == 2 and all(field.isdigit() for field in fields):
                 modifier, code = (int(field) for field in fields)
-                return self.chord(code, (modifier - 1) & 63)
-            return ("ignored-key",)
+                action = self.chord(code, (modifier - 1) & 63)
+                if action != ("ignored-key",):
+                    return action
+            return "\x1b"
         if sequence == "200~":
             return ("paste",)
         if ";" in sequence and sequence[-1:] in "CDHF":
@@ -1813,7 +1816,7 @@ class Editor:
             return "\x1b"
         value = int(code)
         flags = (int(modifier or "1") - 1) & 63
-        if flags & 4:
+        if flags & 4 and flags & 1 and value not in NAVIGATION_CODES:
             return self.chord(value, flags)
         if value in NAVIGATION_CODES:
             return self.decode_csi(f"1;{flags + 1}{NAVIGATION_CODES[value]}") if flags else CSI_KEYS[NAVIGATION_CODES[value]]
