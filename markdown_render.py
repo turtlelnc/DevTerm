@@ -203,7 +203,7 @@ def _fill(tokens, head, continuation, width):
                 limit = max(1, width - visible_len(row_head))
                 continue
             if opening:
-                row.append((opening, None))
+                row.append((opening, style))
             row.append((word, style))
             break
     rows.append(_merge(row_head + row))

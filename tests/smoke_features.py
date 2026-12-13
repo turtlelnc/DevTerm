@@ -32,8 +32,9 @@ def palette(command, env):
             app.expect_exact("Settings")
             app.send("settings")
             app.send("\r")
-            app.expect_exact(" Settings")
+            app.expect_exact("Compiler flags")
             app.send("\x1b")
+            app.expect_exact("Commands")
             app.sendcontrol("q")
             app.expect(pexpect.EOF)
             app.close()
@@ -91,7 +92,7 @@ def sidebar(command, env):
         source = Path(folder) / "chat.c"
         with spawn(command, ["--chat", str(source)], env) as app:
             app.expect_exact("Agent")
-            app.expect_exact("Ask Codex")
+            app.expect_exact("Working in")
             app.send("\x1b")
             app.expect_exact("Commands")
             app.sendcontrol("q")
