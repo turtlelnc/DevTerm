@@ -44,7 +44,7 @@ jobs:
       - name: Test the Node edition
         shell: bash
         run: |
-          node --test src-node/test
+          node --test src-node/test/*.test.js
           node bin/devterm.js --selftest
       - name: Test interactive editor on Linux x64
         if: matrix.target == 'x86_64-linux'
@@ -94,7 +94,7 @@ jobs:
           registry-url: "https://registry.npmjs.org"
       - name: Test the Node edition
         run: |
-          node --test src-node/test
+          node --test src-node/test/*.test.js
           node bin/devterm.js --selftest
       - name: Publish @turtlelnc/devterm
         env:
