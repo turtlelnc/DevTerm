@@ -237,7 +237,7 @@ class FrameTest(unittest.TestCase):
         self.assertEqual(editor.decode_csi("99;5u"), "\x03")
         self.assertEqual(editor.decode_csi("27;5;113~"), "\x1b")
         self.assertEqual(editor.decode_csi("57350;10u"), curses.KEY_SHOME)
-        self.assertEqual(editor.decode_csi("57350;2u"), curses.KEY_LEFT)
+        self.assertEqual(editor.decode_csi("57350;2u"), curses.KEY_SLEFT)
         self.assertEqual(editor.decode_csi("112;2u"), "p")
         self.assertEqual(editor.decode_csi("A"), curses.KEY_UP)
 
