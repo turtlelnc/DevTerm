@@ -1,12 +1,14 @@
 // Text buffer with selection, auto-indent, bracket pairing and an undo stack.
 
+const HEADER_START = /^\s*#\s*include(?:_next)?\s*$/;
+const HEADER_BODY = /^\s*#\s*include(?:_next)?\s*<[^<>]*$/;
 const PAIRS = { "(": ")", "[": "]", "{": "}", '"': '"', "'": "'" };
 const CLOSERS = new Set(Object.values(PAIRS));
 const TYPE_DEFINITION = /\s*(?:class|struct|union|enum(?:\s+(?:class|struct))?)\s+[A-Za-z_]\w*(?:\s+final)?(?:\s*:(?!:)[^;{}()]+)?\s*/;
 const WORD = /[A-Za-z0-9_]/;
 const OPENERS = /[([{]/g;
 const CLOSERS_RE = /[)\]}]/g;
-const COMMENT_OR_STRING = /(\/\/.*$|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?)/;
+const COMMENT_OR_STRING = /\/\/.*$|\/\*.*?(?:\*\/|$)|"(?:\\.|[^"\\])*"?|'(?:\\.|[^'\\])*'?/g;
 const MAX_HISTORY = 400;
 const DEFAULT_INDENT = 4;
 
@@ -300,7 +302,8 @@ export class TextBuffer {
     const line = this.lines[this.row];
     const previous = line[this.col - 1];
     const next = line[this.col];
-    if (this.col > 0 && previous && PAIRS[previous] === next) {
+    const header = previous === "<" && next === ">" && HEADER_START.test(line.slice(0, this.col - 1));
+    if (header || (previous && next && PAIRS[previous] === next && !insideCommentOrString(line, this.col - 1))) {
       this.beginChange();
       let width = 1;
       if (previous === "{" && line.slice(this.col + 1, this.col + 2) === ";") width = 2;
@@ -321,7 +324,7 @@ export class TextBuffer {
     const after = line.slice(this.col);
     const escapedQuote = (char === "'" || char === '"') && (before.length - before.replace(/\\+$/, "").length) % 2 === 1;
     if (pairs && isCode && after.startsWith(char)) {
-      if ((CLOSERS.has(char) && !escapedQuote) || (char === ";" && before.endsWith("}"))) {
+      if ((char === ">" && HEADER_BODY.test(before)) || (CLOSERS.has(char) && !escapedQuote) || (char === ";" && before.endsWith("}"))) {
         this.beginChange();
         this.deleteSelection();
         this.col += 1;
@@ -331,7 +334,9 @@ export class TextBuffer {
     }
     const wraps = after.startsWith(char) && Boolean(PAIRS[char]);
     let closing = "";
-    if (pairs && isCode && PAIRS[char] && !escapedQuote
+    if (pairs && isCode && char === "<" && HEADER_START.test(before) && !after.trim()) {
+      closing = ">";
+    } else if (pairs && isCode && PAIRS[char] && !escapedQuote
       && (!after || /\s/.test(after[0]) || ")]};,".includes(after[0]) || wraps)
       && (char !== "'" || !before || !/[A-Za-z0-9_]/.test(before[before.length - 1]))
       && !insideCommentOrString(line, this.col)) {
@@ -389,7 +394,7 @@ export function opensBlock(head) {
   if (!body) return false;
   const opens = (body.match(OPENERS) || []).length;
   const closes = (body.match(CLOSERS_RE) || []).length;
-  if (opens >= closes) return true;
+  if (opens > closes) return true;
   return /\belse\s*$/.test(body);
 }
 

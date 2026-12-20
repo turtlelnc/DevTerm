@@ -218,6 +218,40 @@ class FrameTest(unittest.TestCase):
         self.assertEqual(editor.agent.messages[-1][1], devterm.MISSING)
         self.assertIn("codex-cpp was not found", editor.agent.messages[-1][1])
 
+    def test_sidebar_timeout_keeps_polling_and_preserves_draft(self):
+        from unittest.mock import Mock
+        editor = self.editor()
+        editor.focus_sidebar()
+        editor.agent.working = True
+        editor.sidebar_input = "中文"
+        editor.sidebar_key("\r")
+        self.assertEqual(editor.sidebar_input, "中文")
+        editor.draw()
+        self.assertEqual(self.screen.cursor, (self.screen.height - 2, editor.panes(self.screen.columns)[1] + 6))
+        editor.read_key = Mock(side_effect=[curses.error("no input"), "\x1b", "\x11"])
+        editor.read_commands()
+        self.assertEqual(editor.read_key.call_count, 3)
+
+    def test_header_pair_and_chinese_comment(self):
+        editor = self.editor(text="")
+        for char in "#include <":
+            editor.edit(char)
+        self.assertEqual(editor.lines, ["#include <>"])
+        editor.edit("\b")
+        self.assertEqual(editor.lines, ["#include "])
+        source = "#include <bits/stdc++.h> //中文注释("
+        for char in source[len("#include "):]:
+            editor.edit(char)
+        self.assertEqual(editor.lines, [source])
+        editor.draw()
+        self.assertEqual(self.screen.cursor, (1, editor.gutter_width() + len(source) + 4))
+        if sys.platform == "win32":
+            self.assertIn("中 文 注 释 (", self.screen.text(1))
+        editor.edit("\n")
+        for char in "cout << a < b":
+            editor.edit(char)
+        self.assertEqual(editor.lines[1], "cout << a < b")
+
     def test_sidebar_and_editor_share_the_frame(self):
         editor = self.editor()
         editor.focus_sidebar()

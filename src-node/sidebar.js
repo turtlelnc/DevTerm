@@ -1,6 +1,6 @@
 // Agent sidebar: header, scrolling transcript and composer. Drawing only; the
 // editor owns input routing and the AgentSession.
-import { visibleWidth } from "./ansi.js";
+import { slice, visibleWidth } from "./ansi.js";
 
 export const BUSY_LABEL = "Codex is working";
 const MIN_WIDTH = 30;
@@ -74,7 +74,8 @@ export function drawSidebar(screen, { row, col, width, height, session, draft, f
     const line = lines[start + index];
     screen.put(row + 1 + index, col, width, line ? ` ${line.text}` : "", line ? line.style : "plain");
   }
-  const composer = draft ? ` > ${draft}` : " > ";
+  const prompt = " > " + draft;
+  const composer = slice(prompt, Math.max(0, visibleWidth(prompt) - width + 1), width - 1);
   screen.put(row + height - 1, col, width, focused ? composer : " ", focused ? "bold" : "plain");
   return { lines, body, start };
 }

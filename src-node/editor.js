@@ -3,7 +3,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { expandTabs, visibleWidth } from "./ansi.js";
+import { expandTabs, slice, visibleWidth } from "./ansi.js";
 import { TextBuffer, decodeFile } from "./buffer.js";
 import { CODE_FILES, BuildError, build, clearForChild, resumeUi, run, suspendUi } from "./build.js";
 import { MISSING_BINARY, AgentSession, launchAgentTui, resolveCodex } from "./agent.js";
@@ -26,7 +26,7 @@ const DOUBLE_CLICK_MS = 420;
 const HINT_EDITOR = " ^O Open  ^S Save  ^B Build  ^R Run  ^F Find  ^N/^P Tabs  ^V Paste  ^K Commands  F6 Settings";
 const HINT_INSIDE = " Up/Down or Tab move   Enter or click to change   Esc back to the editor";
 const HINT_READING = " Up/Down move  Right expand  Left collapse  Enter open  ^O open path  Esc back";
-const HINT_SIDEBAR = " Type a prompt and press Enter   Esc cancels   ^K commands";
+const HINT_SIDEBAR = " Type a prompt and press Enter   ^C Stop   Esc Cancel/Close";
 
 export class Editor {
   constructor({ path = null, input = process.stdin, output = process.stdout, env = process.env, argv = [] } = {}) {
@@ -496,8 +496,7 @@ export class Editor {
       this.message = "Error: no clipboard here. Paste with your terminal shortcut (Ctrl+Shift+V).";
       return;
     }
-    const body = sanitizePaste(text);
-    if (body) this.buffer.buffer.insert(body);
+    this.handlePaste(text);
   }
 
   async startFind(again = false) {
@@ -665,7 +664,10 @@ export class Editor {
       binary,
       root: this.buffer?.path ? resolve(this.buffer.path, "..") : process.cwd(),
       env: this.env,
-      onUpdate: () => this.requestDraw(),
+      onUpdate: () => {
+        this.sidebar.scroll = Infinity;
+        this.requestDraw();
+      },
     });
     if (!binary) this.sidebar.session.push("error", MISSING_BINARY);
   }
@@ -677,17 +679,20 @@ export class Editor {
 
   handleSidebarKey(name) {
     const session = this.sidebar.session;
+    if (name === "ctrl+v") return this.pasteClipboard();
+    if (name === "ctrl+c") return session?.cancel();
     if (name === "ctrl+shift+c") return this.closeSidebar();
     if (name === "escape") {
       if (session?.busy) return void session.cancel();
       return this.closeSidebar();
     }
     if (name === "enter") {
+      if (session?.busy) return;
       const prompt = this.sidebar.draft.trim();
       this.sidebar.draft = "";
       if (!prompt) return;
       session?.start(prompt);
-      this.sidebar.scroll = 0;
+      this.sidebar.scroll = Infinity;
       return;
     }
     if (name === "backspace") {
@@ -695,7 +700,7 @@ export class Editor {
       return;
     }
     if (name === "pageup" || name === "pagedown") {
-      this.sidebar.scroll = Math.max(0, this.sidebar.scroll + (name === "pageup" ? -5 : 5));
+      this.sidebar.scroll = Math.max(0, (Number.isFinite(this.sidebar.scroll) ? this.sidebar.scroll : 0) + (name === "pageup" ? -5 : 5));
       return;
     }
     if (name === "space") {
@@ -1018,7 +1023,11 @@ export class Editor {
     const buffer = this.buffer.buffer;
     if (this.mode === "reading") return { row: 1, col: 0 };
     const caret = expandTabs(buffer.lines[buffer.row].slice(0, buffer.col));
-    if (this.mode === "sidebar" && this.sidebar.open) return { row: this.screen.rows - 3, col: this.editorColumns() };
+    if (this.mode === "sidebar" && this.sidebar.open) {
+      const width = this.layout().sidebar;
+      const offset = Math.min(width - 1, 3 + visibleWidth(this.sidebar.draft));
+      return { row: this.screen.rows - 3, col: this.screen.cols - width + offset };
+    }
     return {
       row: Math.max(0, Math.min(this.screen.rows - 2, 1 + buffer.row - buffer.top)),
       col: Math.max(0, Math.min(this.screen.cols - 1, gutter + visibleWidth(caret) - buffer.left)),
@@ -1051,7 +1060,8 @@ export class Editor {
   paintSpan(y, gutter, room, left, offset, text, style, line) {
     let column = offset === 0 ? 0 : visibleWidth(expandTabs(line.slice(0, offset)));
     const start = Math.max(0, left - column);
-    const visible = text.slice(start, start + room);
+    const available = room - Math.max(0, column - left);
+    const visible = slice(text, start, Math.min(available, visibleWidth(text) - start));
     if (!visible) return;
     this.screen.set(y, gutter + Math.max(0, column - left), visible, style);
   }
@@ -1067,7 +1077,7 @@ export class Editor {
     const start = gutter + Math.max(0, x - buffer.left);
     const end = Math.min(gutter + room, start + width - visibleLeft);
     if (end <= start) return;
-    const text = body.slice(visibleLeft, visibleLeft + (end - start)) || " ";
+    const text = slice(body, visibleLeft, end - start);
     this.screen.set(y, start, text, "reverse");
   }
 
