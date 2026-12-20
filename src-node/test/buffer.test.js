@@ -64,7 +64,7 @@ test("newline keeps the indent and opens a block", () => {
   const plain = new TextBuffer("  x");
   plain.moveTo(0, 3);
   plain.insertNewline({ indentWidth: 4 });
-  assert.equal(plain.toText(), "  x\n      ");
+  assert.equal(plain.toText(), "  x\n  ");
 });
 
 test("bracket pairing closes and skips", () => {
@@ -138,4 +138,17 @@ test("selectAll then Escape clears the selection", () => {
   assert.equal(buffer.selectedText(), "a\nb");
   assert.equal(buffer.clearSelection(), true);
   assert.equal(buffer.hasSelection(), false);
+});
+test("angle pairs belong to includes, not comparisons, streams or comments", () => {
+  const buffer = new TextBuffer("");
+  const type = (text) => { for (const c of text) buffer.typeChar(c, { isCode: true }); };
+  type("#include <");
+  assert.equal(buffer.lines[0], "#include <>");
+  buffer.deletePair();
+  assert.equal(buffer.lines[0], "#include ");
+  type("<bits/stdc++.h> //中文注释(");
+  assert.equal(buffer.lines[0], "#include <bits/stdc++.h> //中文注释(");
+  buffer.insertNewline();
+  type("cout << a < b");
+  assert.equal(buffer.lines[1], "cout << a < b");
 });

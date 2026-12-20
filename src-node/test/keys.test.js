@@ -79,3 +79,9 @@ test("partial escape sequences wait for more input", () => {
   assert.deepEqual(decoder.push("\x1b["), []);
   assert.deepEqual(decoder.push("A").map((event) => event.name), ["up"]);
 });
+test("a Chinese comment survives one-byte terminal chunks", () => {
+  const decoder = new KeyDecoder();
+  const text = "//中文注释";
+  const keys = [...Buffer.from(text)].flatMap((byte) => decoder.push(Buffer.from([byte])));
+  assert.equal(keys.map((key) => key.name).join(""), text);
+});

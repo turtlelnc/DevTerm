@@ -32,6 +32,8 @@ import scrollbar
 from reading_model import list_entries, preview_rows
 
 PAIRS = {"(": ")", "[": "]", "{": "}", '"': '"', "'": "'"}
+HEADER_START = re.compile(r"^\s*#\s*include(?:_next)?\s*")
+HEADER_BODY = re.compile(HEADER_START.pattern + r"<[^<>]*")
 CLOSERS = set(PAIRS.values())
 BRACKETS = re.compile(r"[(){}\[\]]")
 BRACKET_CLOSE = {")": "(", "]": "[", "}": "{"}
@@ -60,8 +62,8 @@ COMMAND_KEYS = {
 BUFFER_FIELDS = ("path", "lines", "newline", "encoding", "row", "col", "top", "left", "anchor", "syntax", "dirty", "symbol_index", "index_stale", "index_revision", "browsing", "bracket_rows", "bracket_pairs")
 NAVIGATION_CODES = {57350: "D", 57351: "C", 57356: "H", 57357: "F"}
 CODE_FILES = C_SOURCES | CPP_SOURCES | HEADERS
-VERSION = "0.12.0"
-BUILD = "261213"
+VERSION = "0.12.1"
+BUILD = "261220"
 PASTE_END = "\x1b[201~"
 PALETTE_ROWS = 10
 PALETTE_WIDTH = 64
@@ -92,6 +94,13 @@ def width(text):
     return sum(0 if unicodedata.category(c) in {"Mn", "Me"} else
                2 if unicodedata.east_asian_width(c) in {"W", "F"} else 1
                for c in text)
+
+
+def console_text(text):
+    """PDCurses stores one WCHAR per cell. Reserve the second cell of wide glyphs."""
+    if sys.platform != "win32" or text.isascii():
+        return text
+    return "".join(c + (" " if width(c) == 2 else "") for c in text)
 
 
 def visual_column(text):
@@ -855,6 +864,10 @@ class Editor:
             self.draw_palette(height, span)
         y, x = self.row - self.top + self.sticky_count + 1, gutter + cursor - self.left
         visible = self.sticky_count + 1 <= y <= body and gutter <= x < span
+        if sidebar_size and self.sidebar_focus:
+            y = height - 2
+            x = sidebar_left + min(sidebar_size - 1, text_width("› " + self.sidebar_input))
+            visible = True
         if visible != self.cursor_visible:
             try:
                 curses.curs_set(int(visible))
@@ -862,7 +875,8 @@ class Editor:
                 pass
             self.cursor_visible = visible
         if visible:
-            self.draw_matches(y, x, body, span)
+            if not self.sidebar_focus:
+                self.draw_matches(y, x, body, span)
             screen.move(y, x)
         screen.refresh()
 
@@ -888,7 +902,7 @@ class Editor:
         prompt = "› " + self.sidebar_input
         visible = fit(prompt, max(0, text_width(prompt) - size + 1), size - 1)
         attribute = curses.A_REVERSE if self.sidebar_focus else curses.A_DIM
-        self.screen.addstr(row, left, visible + " " * max(0, size - 1 - text_width(visible)), attribute)
+        self.screen.addstr(row, left, console_text(visible) + " " * max(0, size - 1 - text_width(visible)), attribute)
 
     def paint_agent_row(self, y, left, size, text, style):
         if style == "you":
@@ -900,7 +914,7 @@ class Editor:
         else:
             attribute = 0
         visible = fit(text, 0, size)
-        self.screen.addstr(y, left, visible + " " * max(0, size - text_width(visible)), attribute)
+        self.screen.addstr(y, left, console_text(visible) + " " * max(0, size - text_width(visible)), attribute)
 
     def draw_palette(self, height, span):
         """Paint the command palette: one input row, then the matching commands."""
@@ -1301,13 +1315,12 @@ class Editor:
         text = self.sidebar_input.strip()
         if not text:
             return
+        self.poll_agent()
+        if not self.agent.start(text, self.agent_root()):
+            return
         self.sidebar_input = ""
         self.agent.add("you", text)
-        root = self.path.parent if self.path.parent.is_dir() else Path.cwd()
-        self.poll_agent()
-        if not self.agent.start(text, root):
-            return
-        self.message = "Codex is working. Escape cancels."
+        self.message = "Codex is working. Ctrl+C cancels."
 
     def poll_agent(self):
         """Move agent output into the transcript, reporting whether anything arrived."""
@@ -1316,6 +1329,12 @@ class Editor:
     def sidebar_key(self, key):
         """Route one key into the agent pane."""
         agent = self.agent
+        if key == ("sidebar",):
+            self.toggle_sidebar()
+            return
+        if key in (("clipboard",), "\x16"):
+            self.sidebar_input += " ".join((read_clipboard() or "").splitlines())
+            return
         if key == "\x1b":
             self.sidebar_focus = False
             return
@@ -1465,7 +1484,7 @@ class Editor:
                     return
                 rendered = fit(segment, self.left, room, column)
                 if rendered:
-                    self.screen.addstr(y, gutter + max(0, column - self.left), rendered, attr)
+                    self.screen.addstr(y, gutter + max(0, column - self.left), console_text(rendered), attr)
                 for char in segment:
                     column += width(cells(char, column))
             start = right
@@ -1506,7 +1525,7 @@ class Editor:
             column += width(cells(char, column))
         visible = fit(selected, self.left, room, column)
         if visible:
-            self.screen.addstr(y, gutter + max(0, column - self.left), visible, curses.A_REVERSE)
+            self.screen.addstr(y, gutter + max(0, column - self.left), console_text(visible), curses.A_REVERSE)
 
     def copy_text(self):
         selection = self.selection()
@@ -1712,6 +1731,7 @@ class Editor:
         self.insert_text(text)
 
     def code_context(self, line, column):
+        self.ensure_syntax(self.row - 1)
         previous_state = self.syntax[self.row - 1][1] if self.row else None
         spans, state = lex(line, previous_state)
         if state and column == len(line):
@@ -1920,7 +1940,9 @@ class Editor:
             self.new_line(before, after, smart)
         elif key in (curses.KEY_BACKSPACE, "\x7f", "\b"):
             if self.col:
-                if (self.preferences["pairs"] and is_code and PAIRS.get(before[-1]) == after[:1]
+                if (self.preferences["pairs"] and is_code and (
+                        PAIRS.get(before[-1]) == after[:1] or
+                        (before.endswith("<") and after.startswith(">") and HEADER_START.fullmatch(before[:-1])))
                         and self.code_context(line, self.col - 1)):
                     length = 1
                     if before.endswith("{") and after.startswith("};") and TYPE_DEFINITION.fullmatch(before[:-1]):
@@ -1945,11 +1967,16 @@ class Editor:
         elif isinstance(key, str) and (key.isprintable() or key == "\t"):
             escaped_quote = key in {"'", '"'} and (len(before) - len(before.rstrip("\\"))) % 2
             if self.preferences["pairs"] and is_code and after.startswith(key):
-                if (key in CLOSERS and not escaped_quote) or (key == ";" and before.endswith("}")):
+                if ((key in CLOSERS and not escaped_quote)
+                        or (key == ">" and HEADER_BODY.fullmatch(before))
+                        or (key == ";" and before.endswith("}"))):
                     self.col += 1
                     return
             closing = ""
-            if (self.preferences["pairs"] and is_code and key in PAIRS and not escaped_quote
+            if (self.preferences["pairs"] and is_code and key == "<" and HEADER_START.fullmatch(before)
+                    and (not after or after.isspace()) and self.code_context(line, self.col)):
+                closing = ">"
+            elif (self.preferences["pairs"] and is_code and key in PAIRS and not escaped_quote
                     and (not after or after[0].isspace() or after[0] in ")]};,")
                     and (key != "'" or not before or not before[-1].isalnum())
                     and self.code_context(line, self.col)):
@@ -2037,7 +2064,14 @@ class Editor:
                 continue
             if self.sidebar_focus:
                 working = self.agent is not None and self.agent.working
-                self.sidebar_key(self.read_key(120 if working else -1))
+                try:
+                    key = self.read_key(120 if working else -1)
+                except curses.error:
+                    if not working:
+                        raise
+                    redraw = False
+                    continue
+                self.sidebar_key(key)
                 continue
             pending = self.index_stale and self.path.suffix in CODE_FILES and (
                 self.preferences["highlight"] or self.preferences["completion"] or refresh_completion

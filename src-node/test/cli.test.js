@@ -7,14 +7,14 @@ function sink() {
 }
 
 test("the version line matches the release", () => {
-  assert.equal(versionText(), "DevTerm v0.12.0(build 261213)");
+  assert.equal(versionText(), "DevTerm v0.12.1(build 261220)");
 });
 
 test("--version prints one line and exits 0", async () => {
   const out = sink();
   const code = await main(["--version"], { out, err: sink(), env: {} });
   assert.equal(code, 0);
-  assert.equal(out.text.trim(), "DevTerm v0.12.0(build 261213)");
+  assert.equal(out.text.trim(), "DevTerm v0.12.1(build 261220)");
 });
 
 test("--help lists every flag", async () => {

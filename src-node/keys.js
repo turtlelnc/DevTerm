@@ -2,6 +2,8 @@
 // CSI/SS3 cursor keys with modifiers, SGR mouse, bracketed paste, and the
 // keyboard protocols terminals use to report modified keys.
 
+import { StringDecoder } from "node:string_decoder";
+
 const ESC = 0x1b;
 const CSI_PARAM = /[0-9;:<=>?]/;
 const CSI_FINAL = /[A-Za-z~]/;
@@ -135,16 +137,13 @@ export class KeyDecoder {
   constructor() {
     this.pending = "";
     this.paste = null;
-    this.spill = null;
+    this.decoder = new StringDecoder("utf8");
   }
 
   /** Feed raw bytes or text; returns the events that are complete so far. */
   push(chunk) {
     if (Buffer.isBuffer(chunk) || chunk instanceof Uint8Array) {
-      const bytes = Buffer.concat([this.spill || Buffer.alloc(0), Buffer.from(chunk)]);
-      const whole = Buffer.from(bytes);
-      this.spill = null;
-      this.pending += whole.toString("utf8");
+      this.pending += this.decoder.write(chunk);
       return this.drain();
     }
     this.pending += String(chunk ?? "");

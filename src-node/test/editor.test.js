@@ -220,3 +220,19 @@ test("no-mouse disables reporting entirely", () => {
   const editor = new Editor({ output: stream, input, env: { LINES: "24", COLUMNS: "80", HOME: tmpdir() }, argv: ["--no-mouse"] });
   assert.equal(editor.mouseEnabled, false);
 });
+test("sidebar keeps a pending draft and positions its caret in cells", () => {
+  const { editor, press } = harness();
+  press("ctrl+shift+c");
+  editor.sidebar.session.busy = true;
+  editor.handle({ type: "paste", text: "中文" });
+  press("enter");
+  assert.equal(editor.sidebar.draft, "中文");
+  const layout = editor.layout();
+  assert.equal(editor.cursorPosition(layout).col, layout.cols - layout.sidebar + 7);
+});
+
+test("horizontal clipping counts Chinese comment cells", () => {
+  const { editor } = harness();
+  editor.paintSpan(1, 0, 4, 3, 0, "//中文注释", "plain", "//中文注释");
+  assert.equal(editor.screen.cells[1].slice(0, 5).map(c => c.text).join(""), " 文  ");
+});
